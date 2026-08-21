@@ -1,0 +1,400 @@
+using System;
+using System.Runtime.InteropServices;
+using System.Windows;
+using System.Windows.Input;
+using System.Windows.Threading;
+using KioskBiz.Admin;
+using KioskBiz.Models;
+using KioskBiz.Services;
+using KioskBiz.Views;
+
+namespace KioskBiz
+{
+    public partial class MainWindow : Window
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct LASTINPUTINFO
+        {
+            public uint cbSize;
+            public uint dwTime;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+
+        private static TimeSpan GetSystemIdleTime()
+        {
+            var lastInputInfo = new LASTINPUTINFO();
+            lastInputInfo.cbSize = (uint)Marshal.SizeOf(lastInputInfo);
+            if (GetLastInputInfo(ref lastInputInfo))
+            {
+                uint idleTicks = (uint)Environment.TickCount - lastInputInfo.dwTime;
+                return TimeSpan.FromMilliseconds(idleTicks);
+            }
+            return TimeSpan.Zero;
+        }
+
+        private readonly ConfigService _configService = new ConfigService();
+        private readonly KeyboardHook _keyboardHook = new KeyboardHook();
+        private readonly ProcessSupervisor _processSupervisor = new ProcessSupervisor();
+        private CentralManagementService? _centralService;
+        private AppSettings _settings;
+        private int _secretClickCount = 0;
+        private DispatcherTimer? _idleTimer;
+        private ScreenSaverWindow? _screenSaverWindow;
+
+        public MainWindow()
+        {
+            InitializeComponent();
+            
+            _settings = _configService.LoadConfig();
+
+            // Register Keyboard Hook for Admin Hotkey & System Key Lockdown
+            _keyboardHook.AdminHotkeyPressed += KeyboardHook_AdminHotkeyPressed;
+
+            // Wire Control Events
+            MainBrowserControl.ResetSessionRequested += (s, e) => ResetGuestSession();
+            MainAppLauncherControl.AppLaunched += (s, app) =>
+            {
+                if (app != null && (app.ExecutablePath.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                                    app.ExecutablePath.StartsWith("https://", StringComparison.OrdinalIgnoreCase)))
+                {
+                    MainBrowserControl.NavigateToUrl(app.ExecutablePath);
+                    TabBrowser.IsChecked = true;
+                    MainBrowserControl.Visibility = Visibility.Visible;
+                    MainAppLauncherControl.Visibility = Visibility.Collapsed;
+                }
+                else
+                {
+                    // Temporarily disable Topmost so launched application shows in front
+                    Topmost = false;
+                }
+            };
+
+            // Start Central Management Sync Service
+            _centralService = new CentralManagementService(_settings);
+            _centralService.RemoteCommandReceived += CentralService_RemoteCommandReceived;
+            _centralService.RemoteConfigReceived += CentralService_RemoteConfigReceived;
+            _centralService.Start(_settings);
+
+            ApplyConfiguration();
+            StartIdleTimer();
+        }
+
+        private void StartIdleTimer()
+        {
+            _idleTimer = new DispatcherTimer();
+            _idleTimer.Interval = TimeSpan.FromSeconds(2);
+            _idleTimer.Tick += IdleTimer_Tick;
+            _idleTimer.Start();
+        }
+
+        private void IdleTimer_Tick(object? sender, EventArgs e)
+        {
+            if (!_settings.EnableScreenSaver) return;
+            if (_screenSaverWindow != null) return; // Already displaying screensaver
+
+            // Do not display screensaver if Admin account is currently logged on
+            if (DriveSecurityHelper.IsAdminUserLoggedOn()) return;
+
+            int timeoutSec = _settings.IdleTimeoutSeconds > 0 ? _settings.IdleTimeoutSeconds : 240;
+            double currentIdleSec = GetSystemIdleTime().TotalSeconds;
+
+            if (currentIdleSec >= timeoutSec)
+            {
+                ShowScreenSaver();
+            }
+        }
+
+        private void ShowScreenSaver()
+        {
+            if (_screenSaverWindow != null) return;
+
+            // 1. Reset guest session (closes open apps & clears browser session)
+            ResetGuestSession();
+
+            // 2. Open branded full-screen screensaver
+            _screenSaverWindow = new ScreenSaverWindow(_settings)
+            {
+                Owner = this,
+                WindowStartupLocation = WindowStartupLocation.CenterScreen
+            };
+
+            _screenSaverWindow.DismissRequested += (s, e) =>
+            {
+                _screenSaverWindow = null;
+                Activate();
+                Focus();
+            };
+
+            _screenSaverWindow.Show();
+        }
+
+        private void ApplyConfiguration()
+        {
+            // Apply Hotel Branding & Logo
+            TxtHotelName.Text = string.IsNullOrWhiteSpace(_settings.HotelName) 
+                ? "Holiday Inn & Suites Mississauga West - Meadowvale" 
+                : _settings.HotelName;
+
+            try
+            {
+                string logoPath = _settings.LogoImagePath;
+                if (!System.IO.Path.IsPathRooted(logoPath))
+                {
+                    logoPath = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, logoPath);
+                }
+
+                if (System.IO.File.Exists(logoPath))
+                {
+                    var bitmap = new System.Windows.Media.Imaging.BitmapImage();
+                    bitmap.BeginInit();
+                    bitmap.UriSource = new Uri(logoPath, UriKind.Absolute);
+                    bitmap.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad;
+                    bitmap.EndInit();
+
+                    ImgHotelLogo.Source = bitmap;
+                    ImgHotelLogo.Visibility = Visibility.Visible;
+                    TxtDefaultLogoIcon.Visibility = Visibility.Collapsed;
+                }
+                else
+                {
+                    ImgHotelLogo.Visibility = Visibility.Collapsed;
+                    TxtDefaultLogoIcon.Visibility = Visibility.Visible;
+                }
+            }
+            catch
+            {
+                ImgHotelLogo.Visibility = Visibility.Collapsed;
+                TxtDefaultLogoIcon.Visibility = Visibility.Visible;
+            }
+
+            // Apply Browser Settings
+            MainBrowserControl.ApplySettings(_settings);
+
+            // Apply Allowed Apps to Launcher
+            _processSupervisor.SetDriveBlockActive(_settings.BlockDriveAccess);
+            MainAppLauncherControl.LoadApps(_settings.AllowedApps, _processSupervisor);
+
+            // Apply Lockdown Mode Window State & Taskbar Visibility based on User Role
+            bool isAdmin = DriveSecurityHelper.IsAdminUserLoggedOn();
+
+            if (isAdmin)
+            {
+                // Admin account (CORP): ALWAYS keep Taskbar visible and unlock restrictions so Admin can configure PC freely!
+                WindowStyle = WindowStyle.SingleBorderWindow;
+                WindowState = WindowState.Normal;
+                ResizeMode = ResizeMode.CanResize;
+                Topmost = false;
+                ShowInTaskbar = true;
+                _keyboardHook.EnableLockdown(false);
+                TaskbarSecurityHelper.SetTaskbarVisible(true);
+                _processSupervisor.SetDriveBlockActive(false);
+                DriveSecurityHelper.SetDriveAccessBlocked(false, out _);
+            }
+            else if (_settings.LockdownModeEnabled)
+            {
+                // KioskUser account: Enforce full kiosk lockdown, hide taskbar, and block Save As
+                WindowStyle = WindowStyle.None;
+                WindowState = WindowState.Maximized;
+                ResizeMode = ResizeMode.NoResize;
+                Topmost = true;
+                ShowInTaskbar = false;
+                _keyboardHook.EnableLockdown(true);
+                TaskbarSecurityHelper.SetTaskbarVisible(false);
+                _processSupervisor.SetDriveBlockActive(_settings.BlockDriveAccess);
+                if (_settings.BlockDriveAccess)
+                {
+                    DriveSecurityHelper.SetDriveAccessBlocked(true, out _);
+                }
+            }
+            else
+            {
+                // Dev / Non-Lockdown Mode for safe testing
+                WindowStyle = WindowStyle.SingleBorderWindow;
+                WindowState = WindowState.Normal;
+                ResizeMode = ResizeMode.CanResize;
+                Topmost = false;
+                ShowInTaskbar = true;
+                _keyboardHook.EnableLockdown(false);
+                TaskbarSecurityHelper.SetTaskbarVisible(true);
+            }
+
+            // Start/Update Central Management Sync
+            _centralService?.Start(_settings);
+        }
+
+        private void TabBrowser_Checked(object sender, RoutedEventArgs e)
+        {
+            if (MainBrowserControl != null && MainAppLauncherControl != null)
+            {
+                MainBrowserControl.Visibility = Visibility.Visible;
+                MainAppLauncherControl.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        private void TabApps_Checked(object sender, RoutedEventArgs e)
+        {
+            if (MainBrowserControl != null && MainAppLauncherControl != null)
+            {
+                MainBrowserControl.Visibility = Visibility.Collapsed;
+                MainAppLauncherControl.Visibility = Visibility.Visible;
+            }
+        }
+
+        private async void ResetGuestSession()
+        {
+            try
+            {
+                // 1. Close any launched external processes (documents, apps, games, LibreOffice, Acrobat)
+                _processSupervisor.CloseAllTrackedProcesses();
+
+                // 2. Clear browser cache, cookies, history, local storage & navigate to Home Page
+                await MainBrowserControl.ClearSessionAsync();
+
+                // 3. Explicitly enforce browser home page navigation
+                string homeUrl = string.IsNullOrWhiteSpace(_settings.HomePageUrl) ? "https://www.google.com" : _settings.HomePageUrl;
+                MainBrowserControl.NavigateToUrl(homeUrl);
+
+                // 4. Reset tab view back to Web Browser home tab
+                TabBrowser.IsChecked = true;
+                MainBrowserControl.Visibility = Visibility.Visible;
+                MainAppLauncherControl.Visibility = Visibility.Collapsed;
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"Error resetting guest session: {ex.Message}");
+            }
+        }
+
+        private void Window_Closing(object sender, System.ComponentModel.CancelEventArgs e)
+        {
+            if (_settings.LockdownModeEnabled && !DriveSecurityHelper.IsAdminUserLoggedOn())
+            {
+                e.Cancel = true; // Prevent closing in Kiosk mode unless initiated by Admin
+            }
+        }
+
+        private void Window_StateChanged(object sender, EventArgs e)
+        {
+            if (_settings.LockdownModeEnabled && !DriveSecurityHelper.IsAdminUserLoggedOn())
+            {
+                if (WindowState == WindowState.Minimized)
+                {
+                    WindowState = WindowState.Maximized;
+                }
+            }
+        }
+
+        #region Admin Authorization & Exit
+        private void BtnAdminSettings_Click(object sender, RoutedEventArgs e)
+        {
+            PromptForAdminAccess();
+        }
+
+        private void KeyboardHook_AdminHotkeyPressed(object? sender, EventArgs e)
+        {
+            Dispatcher.Invoke(() => PromptForAdminAccess());
+        }
+
+        private void SecretCorner_MouseDown(object sender, MouseButtonEventArgs e)
+        {
+            _secretClickCount++;
+            if (_secretClickCount >= 3)
+            {
+                _secretClickCount = 0;
+                PromptForAdminAccess();
+            }
+        }
+
+        private void PromptForAdminAccess()
+        {
+            try
+            {
+                _processSupervisor.PauseWatcher(true);
+
+                var authDialog = new PasswordDialog(_settings.AdminPassword)
+                {
+                    Owner = this,
+                    WindowStartupLocation = WindowStartupLocation.CenterOwner
+                };
+                if (authDialog.ShowDialog() == true && authDialog.IsAuthenticated)
+                {
+                    var adminWindow = new AdminWindow(_settings, _configService)
+                    {
+                        Owner = this,
+                        WindowStartupLocation = WindowStartupLocation.CenterOwner
+                    };
+                    if (adminWindow.ShowDialog() == true)
+                    {
+                        if (adminWindow.ShouldExitApplication)
+                        {
+                            // Explicit exit requested by admin
+                            _keyboardHook.EnableLockdown(false);
+                            _processSupervisor.CloseAllTrackedProcesses();
+                            Application.Current.Shutdown();
+                            return;
+                        }
+
+                        if (adminWindow.SettingsChanged)
+                        {
+                            // Reload and re-apply settings
+                            _settings = _configService.LoadConfig();
+                            ApplyConfiguration();
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                _processSupervisor.PauseWatcher(false);
+            }
+        }
+        #endregion
+
+        #region Central Management Event Handlers
+        private void CentralService_RemoteCommandReceived(object? sender, string action)
+        {
+            Dispatcher.Invoke(() =>
+            {
+                if (action.Equals("reset_session", StringComparison.OrdinalIgnoreCase))
+                {
+                    ResetGuestSession();
+                }
+                else if (action.Equals("restart_app", StringComparison.OrdinalIgnoreCase))
+                {
+                    TaskbarSecurityHelper.SetTaskbarVisible(true);
+                    System.Diagnostics.Process.Start(Environment.ProcessPath ?? System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "KioskBiz.exe"));
+                    Application.Current.Shutdown();
+                }
+                else if (action.Equals("restart_pc", StringComparison.OrdinalIgnoreCase))
+                {
+                    TaskbarSecurityHelper.SetTaskbarVisible(true);
+                    System.Diagnostics.Process.Start("shutdown.exe", "/r /t 0");
+                }
+            });
+        }
+
+        private void CentralService_RemoteConfigReceived(object? sender, AppSettings newSettings)
+        {
+            Dispatcher.Invoke(() =>
+            {
+                _settings = newSettings;
+                _configService.SaveConfig(_settings);
+                ApplyConfiguration();
+            });
+        }
+        #endregion
+
+        protected override void OnClosed(EventArgs e)
+        {
+            _idleTimer?.Stop();
+            _centralService?.Dispose();
+            _keyboardHook.Dispose();
+            _processSupervisor.SetDriveBlockActive(false);
+            DriveSecurityHelper.SetDriveAccessBlocked(false, out _);
+            TaskbarSecurityHelper.SetTaskbarVisible(true);
+            base.OnClosed(e);
+        }
+    }
+}

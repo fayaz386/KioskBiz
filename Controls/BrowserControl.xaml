@@ -1,0 +1,69 @@
+<UserControl x:Class="KioskBiz.Controls.BrowserControl"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
+             Background="#F8F9FA">
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- Browser Toolbar -->
+        <Border Grid.Row="0" Background="#2C3E50" Padding="10,8">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+
+                <!-- Navigation Buttons -->
+                <StackPanel Grid.Column="0" Orientation="Horizontal" Margin="0,0,10,0">
+                    <Button x:Name="BtnBack" Content="&#x21E6;" ToolTip="Back" Width="36" Height="34" Margin="0,0,4,0" 
+                            Click="BtnBack_Click" FontSize="18" FontWeight="Bold" Background="#34495E" Foreground="White" BorderThickness="0"/>
+                    <Button x:Name="BtnForward" Content="&#x21E8;" ToolTip="Forward" Width="36" Height="34" Margin="0,0,4,0" 
+                            Click="BtnForward_Click" FontSize="18" FontWeight="Bold" Background="#34495E" Foreground="White" BorderThickness="0"/>
+                    <Button x:Name="BtnReload" Content="&#x21BB;" ToolTip="Refresh" Width="36" Height="34" Margin="0,0,4,0" 
+                            Click="BtnReload_Click" FontSize="16" FontWeight="Bold" Background="#34495E" Foreground="White" BorderThickness="0"/>
+                    <Button x:Name="BtnHome" Content="&#x2302;" ToolTip="Home" Width="36" Height="34" Margin="0,0,4,0" 
+                            Click="BtnHome_Click" FontSize="18" FontWeight="Bold" Background="#34495E" Foreground="White" BorderThickness="0"/>
+                </StackPanel>
+
+                <!-- URL Address Bar -->
+                <Grid Grid.Column="1">
+                    <TextBox x:Name="TxtUrl" Height="34" FontSize="14" VerticalContentAlignment="Center" Padding="10,0" 
+                             KeyDown="TxtUrl_KeyDown" Background="White" Foreground="#222"/>
+                </Grid>
+
+                <!-- Actions: Print & End Session -->
+                <StackPanel Grid.Column="2" Orientation="Horizontal" Margin="10,0,0,0">
+                    <Button x:Name="BtnGo" Content="Go" Width="50" Height="34" Margin="0,0,8,0" 
+                            Click="BtnGo_Click" Background="#27AE60" Foreground="White" FontWeight="Bold" BorderThickness="0"/>
+                    <Button x:Name="BtnPrint" Content="&#x1F5A8; Print" ToolTip="Print Web Page or Document" Height="34" Padding="12,0" Margin="0,0,8,0" 
+                            Click="BtnPrint_Click" Background="#2980B9" Foreground="White" FontWeight="Bold" BorderThickness="0"/>
+                    <Button x:Name="BtnResetSession" Content="&#x21BA; Clear Session" ToolTip="Clear browsing history, cookies, close open apps and return home" Height="34" Padding="12,0" 
+                            Click="BtnResetSession_Click" Background="#C0392B" Foreground="White" FontWeight="Bold" BorderThickness="0"/>
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- WebView2 Browser Host -->
+        <Grid Grid.Row="1">
+            <wv2:WebView2 x:Name="WebViewHost" NavigationStarting="WebViewHost_NavigationStarting"/>
+            
+            <ProgressBar x:Name="LoadingBar" Height="3" VerticalAlignment="Top" IsIndeterminate="True" 
+                         Visibility="Collapsed" Foreground="#27AE60"/>
+        </Grid>
+
+        <!-- Footer / Status Bar -->
+        <Border Grid.Row="2" Background="#ECF0F1" Padding="10,4" BorderBrush="#BDC3C7" BorderThickness="0,1,0,0">
+            <Grid>
+                <TextBlock x:Name="TxtStatus" Text="Ready" FontSize="11" Foreground="#7F8C8D"/>
+                <TextBlock Text="KioskBiz © 2026 West Star Hospitality Group Ltd.  All rights reserved." HorizontalAlignment="Center" FontSize="11" Foreground="#7F8C8D" FontWeight="SemiBold"/>
+                <TextBlock Text="Protected Hotel Business Centre Session" HorizontalAlignment="Right" FontSize="11" Foreground="#7F8C8D"/>
+            </Grid>
+        </Border>
+    </Grid>
+</UserControl>

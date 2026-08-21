@@ -1,0 +1,21 @@
+# Build & Output Directories
+bin/
+obj/
+out/
+build/
+node_modules/
+
+# Visual Studio & IDE files
+.vs/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.log
+
+# Temp & OS generated files
+.DS_Store
+Thumbs.db
+error.log
+scratch/

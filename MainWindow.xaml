@@ -1,0 +1,85 @@
+<Window x:Class="KioskBiz.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:controls="clr-namespace:KioskBiz.Controls"
+        Title="KioskBiz - Hotel Business Centre" Height="768" Width="1024"
+        WindowStartupLocation="CenterScreen" Background="#F4F6F9"
+        Closing="Window_Closing"
+        StateChanged="Window_StateChanged">
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
+
+        <!-- Top Header Navigation Bar -->
+        <Border Grid.Row="0" Background="#1A252F" Padding="15,10">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+
+                <!-- Hotel Branding & Title -->
+                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,20,0">
+                    <Grid VerticalAlignment="Center" Margin="0,0,10,0">
+                        <TextBlock x:Name="TxtDefaultLogoIcon" Text="&#x1F3E8;" FontSize="24" Foreground="#E74C3C" Visibility="Collapsed"/>
+                        <Image x:Name="ImgHotelLogo" Height="38" MaxWidth="180" Stretch="Uniform" VerticalAlignment="Center"/>
+                    </Grid>
+                    <StackPanel Orientation="Vertical" VerticalAlignment="Center">
+                        <TextBlock x:Name="TxtHotelName" Text="Holiday Inn &amp; Suites Mississauga West - Meadowvale" FontSize="14" FontWeight="Bold" Foreground="White" TextWrapping="Wrap" MaxWidth="400"/>
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="Guest Business Centre" FontSize="11" Foreground="#BDC3C7"/>
+                            <TextBlock Text=" • KioskBiz © 2026 West Star Hospitality Group Ltd." FontSize="11" Foreground="#95A5A6" Margin="4,0,0,0" FontWeight="SemiBold"/>
+                        </StackPanel>
+                    </StackPanel>
+                </StackPanel>
+
+                <!-- Navigation Tabs -->
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <RadioButton x:Name="TabBrowser" Content="&#x1F310; Web Browser" Style="{StaticResource {x:Type ToggleButton}}"
+                                 Width="150" Height="40" FontSize="14" FontWeight="Bold" IsChecked="True"
+                                 Checked="TabBrowser_Checked" Margin="0,0,8,0"
+                                 Background="#34495E" Foreground="White" BorderThickness="0" Cursor="Hand"/>
+
+                    <RadioButton x:Name="TabApps" Content="&#x1F4BE; Applications" Style="{StaticResource {x:Type ToggleButton}}"
+                                 Width="150" Height="40" FontSize="14" FontWeight="Bold"
+                                 Checked="TabApps_Checked" Margin="0,0,8,0"
+                                 Background="#34495E" Foreground="White" BorderThickness="0" Cursor="Hand"/>
+                </StackPanel>
+
+                <!-- Invisible Admin Gear Trigger in Top-Right Corner -->
+                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="BtnAdminSettings" Width="40" Height="40" Click="BtnAdminSettings_Click" Cursor="Hand">
+                        <Button.Style>
+                            <Style TargetType="Button">
+                                <Setter Property="Background" Value="#1A252F"/>
+                                <Setter Property="Foreground" Value="#1A252F"/>
+                                <Setter Property="Template">
+                                    <Setter.Value>
+                                        <ControlTemplate TargetType="Button">
+                                            <Border Background="{TemplateBinding Background}" BorderThickness="0">
+                                                <TextBlock Text="&#x2699;" FontSize="18" Foreground="#1A252F" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                            </Border>
+                                        </ControlTemplate>
+                                    </Setter.Value>
+                                </Setter>
+                            </Style>
+                        </Button.Style>
+                    </Button>
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- Main View Container -->
+        <Grid Grid.Row="1">
+            <controls:BrowserControl x:Name="MainBrowserControl" Visibility="Visible"/>
+            <controls:AppLauncherControl x:Name="MainAppLauncherControl" Visibility="Collapsed"/>
+
+            <!-- Secret Corner Button (Hidden Trigger in Bottom-Right Corner) -->
+            <Border HorizontalAlignment="Right" VerticalAlignment="Bottom" Width="20" Height="20" 
+                    Background="Transparent" Cursor="Hand" MouseDown="SecretCorner_MouseDown" ToolTip="Admin Secret Corner"/>
+        </Grid>
+    </Grid>
+</Window>

@@ -1,0 +1,415 @@
+<Window x:Class="KioskBiz.Admin.AdminWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="KioskBiz - Administrator Settings" Height="650" Width="850"
+        WindowStartupLocation="CenterScreen" Background="#F4F6F9">
+    <Grid Margin="20">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- Top Header -->
+        <Border Grid.Row="0" Background="#1A252F" Padding="20,15" CornerRadius="6" Margin="0,0,0,15">
+            <Grid>
+                <StackPanel Orientation="Vertical">
+                    <TextBlock Text="KioskBiz Administration &amp; Configuration" FontSize="20" FontWeight="Bold" Foreground="White"/>
+                    <TextBlock Text="Configure security lockdown, allowed software, web filtering, and auto-login settings" FontSize="12" Foreground="#BDC3C7"/>
+                </StackPanel>
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                    <Button Content="🔄 Restart App" Width="110" Height="36" Click="BtnRestartApp_Click" Margin="0,0,8,0"
+                            Background="#3498DB" Foreground="White" FontWeight="Bold" BorderThickness="0" Cursor="Hand"/>
+                    <Button Content="⚡ Restart PC" Width="110" Height="36" Click="BtnRestartPC_Click" Margin="0,0,8,0"
+                            Background="#E67E22" Foreground="White" FontWeight="Bold" BorderThickness="0" Cursor="Hand"/>
+                    <Button Content="❌ Exit Kiosk" Width="110" Height="36" Click="BtnExitApp_Click"
+                            Background="#E74C3C" Foreground="White" FontWeight="Bold" BorderThickness="0" Cursor="Hand"/>
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- Main Tab Control -->
+        <TabControl Grid.Row="1" Background="White" BorderBrush="#E0E0E0">
+            
+            <!-- Tab 1: General & Security -->
+            <TabItem Header="General &amp; Security" FontSize="14" Padding="15,8">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="20">
+                    <StackPanel Orientation="Vertical">
+                        
+                        <!-- Lockdown Toggle -->
+                        <Border Background="#FFF9E6" BorderBrush="#FFE0B2" BorderThickness="1" Padding="15" CornerRadius="6" Margin="0,0,0,20">
+                            <StackPanel Orientation="Vertical">
+                                <CheckBox x:Name="ChkLockdownMode" Content="Enable Full System Kiosk Lockdown Mode" 
+                                          FontSize="16" FontWeight="Bold" Foreground="#D9534F" Margin="0,0,0,5"/>
+                                <TextBlock Text="When ENABLED: Hides Taskbar, enforces full screen, and suppresses Windows keys, Alt+Tab, Alt+F4, and Task Manager." 
+                                           Foreground="#666" FontSize="12" TextWrapping="Wrap"/>
+                                <TextBlock Text="Note: Keep DISABLED while testing on your development PC!" 
+                                           Foreground="#C0392B" FontSize="12" FontWeight="Bold" Margin="0,5,0,0"/>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Branding & Customization -->
+                        <GroupBox Header="Hotel Branding &amp; Custom Logo" Margin="0,0,0,20">
+                            <Grid Margin="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="150"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+
+                                <TextBlock Text="Hotel / Facility Name:" VerticalAlignment="Center" Margin="0,5"/>
+                                <TextBox x:Name="TxtHotelName" Grid.Column="1" Grid.ColumnSpan="2" Height="30" VerticalContentAlignment="Center" Margin="0,5"/>
+
+                                <TextBlock Grid.Row="1" Text="Logo Image Path:" VerticalAlignment="Center" Margin="0,5"/>
+                                <TextBox x:Name="TxtLogoPath" Grid.Row="1" Grid.Column="1" Height="30" VerticalContentAlignment="Center" Margin="0,5,5,5"/>
+                                <Button Grid.Row="1" Grid.Column="2" Content="Browse Logo..." Click="BtnBrowseLogo_Click" Height="30" Padding="10,0" Margin="0,5"/>
+                            </Grid>
+                        </GroupBox>
+
+                        <!-- Kiosk Screensaver & Idle Timeout Settings -->
+                        <GroupBox Header="Kiosk Screensaver &amp; Idle Session Reset" Margin="0,0,0,20">
+                            <Grid Margin="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="200"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+
+                                <CheckBox x:Name="ChkEnableScreensaver" Grid.ColumnSpan="2" 
+                                          Content="Turn ON Kiosk Screensaver &amp; Idle Auto-Reset" 
+                                          FontSize="14" FontWeight="Bold" Foreground="#2980B9" Margin="0,0,0,10"/>
+
+                                <TextBlock Grid.Row="1" Text="Screensaver Timeout (Seconds):" VerticalAlignment="Center" Margin="0,5"/>
+                                <StackPanel Grid.Row="1" Grid.Column="1" Orientation="Horizontal" Margin="0,5"
+                                            IsEnabled="{Binding ElementName=ChkEnableScreensaver, Path=IsChecked}">
+                                    <TextBox x:Name="TxtIdleTimeoutSeconds" Width="100" Height="30" VerticalContentAlignment="Center" FontSize="14" Padding="5,0"/>
+                                    <TextBlock Text="seconds (Default: 240 seconds = 4 minutes)" VerticalAlignment="Center" Foreground="#666" FontSize="12" Margin="10,0,0,0"/>
+                                </StackPanel>
+
+                                <TextBlock Grid.Row="2" Grid.ColumnSpan="2" 
+                                           Text="When ENABLED, after X seconds of idle inactivity, KioskBiz displays the hotel screensaver and resets the guest session. When UNCHECKED (OFF), the screensaver is completely disabled." 
+                                           Foreground="#666" FontSize="11" TextWrapping="Wrap" Margin="0,8,0,0"/>
+                            </Grid>
+                        </GroupBox>
+
+                        <!-- Central Management Server Sync -->
+                        <GroupBox Header="Central Management Web Portal &amp; Remote Sync" Margin="0,0,0,20">
+                            <Grid Margin="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="150"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+
+                                <CheckBox x:Name="ChkCentralSync" Grid.ColumnSpan="2" Content="Enable Remote Sync &amp; Central Management Heartbeat" FontSize="14" FontWeight="Bold" Margin="0,0,0,10"/>
+
+                                <TextBlock Grid.Row="1" Text="Management Server URL:" VerticalAlignment="Center" Margin="0,5"/>
+                                <TextBox x:Name="TxtCentralServerUrl" Grid.Row="1" Grid.Column="1" Height="30" VerticalContentAlignment="Center" Margin="0,5"/>
+
+                                <TextBlock Grid.Row="2" Text="Kiosk Hardware ID:" VerticalAlignment="Center" Margin="0,5"/>
+                                <TextBox x:Name="TxtKioskId" Grid.Row="2" Grid.Column="1" Height="30" VerticalContentAlignment="Center" IsReadOnly="True" Background="#F0F0F0" Margin="0,5"/>
+                            </Grid>
+                        </GroupBox>
+
+                        <!-- Drive Security & Download Lockdown -->
+                        <GroupBox Header="Drive Security &amp; Browser Download Lockdown" Margin="0,0,0,20">
+                            <StackPanel Margin="10">
+                                <CheckBox x:Name="ChkBlockDownloads" Content="Block All Browser Downloads (Prevents guests downloading files/EXEs)" 
+                                          FontSize="14" FontWeight="Bold" Foreground="#D9534F" Margin="0,0,0,5"/>
+                                <TextBlock Text="When enabled, WebView2 cancels all download attempts and shows a security warning." 
+                                           Foreground="#666" FontSize="11" TextWrapping="Wrap" Margin="0,0,0,10"/>
+
+                                <CheckBox x:Name="ChkBlockDriveAccess" Content="Block Access to Local &amp; Network Drives (C:, D:, \\network shares, file:// URLs)" 
+                                          FontSize="14" FontWeight="Bold" Foreground="#D9534F" Margin="0,0,0,5"/>
+                                <TextBlock Text="When enabled, Windows policies block browsing local/network drives in Explorer, File dialogs, and browser URLs." 
+                                           Foreground="#666" FontSize="11" TextWrapping="Wrap"/>
+                            </StackPanel>
+                        </GroupBox>
+
+                        <!-- USB Storage Lockdown -->
+                        <GroupBox Header="USB Port Security &amp; Storage Lockdown" Margin="0,0,0,20">
+                            <StackPanel Margin="10">
+                                <CheckBox x:Name="ChkBlockUsbStorage" Content="Block USB Mass Storage Drives (Prevents guests plugging in USB flash drives)" 
+                                          FontSize="14" FontWeight="Bold" Foreground="#D9534F" Margin="0,0,0,5"/>
+                                <TextBlock Text="When enabled, Windows blocks USB storage drives while preserving USB keyboards, mice, and printers." 
+                                           Foreground="#666" FontSize="11" TextWrapping="Wrap"/>
+                            </StackPanel>
+                        </GroupBox>
+
+                        <!-- Dedicated Business Center Printer -->
+                        <GroupBox Header="Designated Business Center Printer" Margin="0,0,0,20">
+                            <Grid Margin="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="160"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+
+                                <TextBlock Text="Select Designated Printer:" VerticalAlignment="Center" Margin="0,5"/>
+                                <ComboBox x:Name="CmbPrinters" Grid.Column="1" Height="30" VerticalContentAlignment="Center" Margin="0,5,5,5"/>
+                                <Button Grid.Column="2" Content="Refresh Printers" Click="BtnRefreshPrinters_Click" Height="30" Padding="10,0" Margin="0,5"/>
+
+                                <CheckBox x:Name="ChkShowPrintDialog" Grid.Row="1" Grid.ColumnSpan="3" 
+                                          Content="Show Windows Print Dialog to Guests (Allows guests to select pages/color)" 
+                                          IsChecked="True" FontSize="13" Margin="0,10,0,0"/>
+                            </Grid>
+                        </GroupBox>
+
+                        <!-- Admin Password -->
+                        <GroupBox Header="Admin Password Setup" Margin="0,0,0,20">
+                            <Grid Margin="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="150"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+
+                                <TextBlock Text="New Password:" VerticalAlignment="Center" Margin="0,5"/>
+                                <PasswordBox x:Name="TxtNewPassword" Grid.Column="1" Height="30" Margin="0,5"/>
+
+                                <TextBlock Grid.Row="1" Text="Confirm Password:" VerticalAlignment="Center" Margin="0,5"/>
+                                <PasswordBox x:Name="TxtConfirmPassword" Grid.Row="1" Grid.Column="1" Height="30" Margin="0,5"/>
+                            </Grid>
+                        </GroupBox>
+
+                        <!-- Home Page & Timeout -->
+                        <GroupBox Header="Browser &amp; Session Options">
+                            <Grid Margin="10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="150"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+
+                                <TextBlock Text="Home Page URL:" VerticalAlignment="Center" Margin="0,5"/>
+                                <TextBox x:Name="TxtHomePageUrl" Grid.Column="1" Height="30" VerticalContentAlignment="Center" Margin="0,5"/>
+
+                                <TextBlock Grid.Row="1" Text="Idle Timeout (Mins):" VerticalAlignment="Center" Margin="0,5"/>
+                                <TextBox x:Name="TxtIdleTimeout" Grid.Row="1" Grid.Column="1" Height="30" VerticalContentAlignment="Center" Margin="0,5"/>
+                            </Grid>
+                        </GroupBox>
+
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <!-- Tab 2: Allowed Applications -->
+            <TabItem Header="Allowed Applications" FontSize="14" Padding="15,8">
+                <Grid Margin="20">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+
+                    <ListView x:Name="LstAllowedApps" Grid.Row="0" Margin="0,0,0,15">
+                        <ListView.View>
+                            <GridView>
+                                <GridViewColumn Header="Name" DisplayMemberBinding="{Binding Name}" Width="180"/>
+                                <GridViewColumn Header="Category" DisplayMemberBinding="{Binding Category}" Width="130"/>
+                                <GridViewColumn Header="Executable Path" DisplayMemberBinding="{Binding ExecutablePath}" Width="350"/>
+                                <GridViewColumn Header="Enabled" DisplayMemberBinding="{Binding IsEnabled}" Width="70"/>
+                            </GridView>
+                        </ListView.View>
+                    </ListView>
+
+                    <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,0,0,15">
+                        <Button Content="Auto-Detect Common Apps" Click="BtnAutoDetectApps_Click" Width="180" Height="32" Margin="0,0,10,0"
+                                Background="#3498DB" Foreground="White" FontWeight="Bold" BorderThickness="0"/>
+                        <Button Content="Remove Selected App" Click="BtnRemoveApp_Click" Width="160" Height="32"
+                                Background="#E74C3C" Foreground="White" FontWeight="Bold" BorderThickness="0"/>
+                    </StackPanel>
+
+                    <!-- Add New App Controls -->
+                    <GroupBox Grid.Row="2" Header="Add New Application">
+                        <Grid Margin="10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="100"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                            </Grid.RowDefinitions>
+
+                            <TextBlock Text="App Name:" VerticalAlignment="Center" Margin="0,4"/>
+                            <TextBox x:Name="TxtAppName" Grid.Column="1" Height="28" Margin="0,4"/>
+
+                            <TextBlock Grid.Row="1" Text="Exe Path:" VerticalAlignment="Center" Margin="0,4"/>
+                            <TextBox x:Name="TxtAppPath" Grid.Row="1" Grid.Column="1" Height="28" Margin="0,4"/>
+                            <Button Grid.Row="1" Grid.Column="2" Content="Browse..." Click="BtnBrowseApp_Click" Width="80" Height="28" Margin="5,4,0,4"/>
+
+                            <TextBlock Grid.Row="2" Text="Category:" VerticalAlignment="Center" Margin="0,4"/>
+                            <TextBox x:Name="TxtAppCategory" Grid.Row="2" Grid.Column="1" Height="28" Margin="0,4" Text="Office &amp; Documents"/>
+                            <Button Grid.Row="2" Grid.Column="2" Content="Add App" Click="BtnAddApp_Click" Width="80" Height="28" Margin="5,4,0,4"
+                                    Background="#27AE60" Foreground="White" FontWeight="Bold" BorderThickness="0"/>
+                        </Grid>
+                    </GroupBox>
+                </Grid>
+            </TabItem>
+
+            <!-- Tab 3: Web Filtering -->
+            <TabItem Header="Web Filtering" FontSize="14" Padding="15,8">
+                <Grid Margin="20">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+
+                    <StackPanel Grid.Row="0" Margin="0,0,0,15">
+                        <CheckBox x:Name="ChkFilterEnabled" Content="Enable Web Content &amp; Site Filtering" FontSize="15" FontWeight="Bold" Margin="0,0,0,5"/>
+                        <CheckBox x:Name="ChkBlockAdult" Content="Enable Adult Content / NSFW Preset Filter" FontSize="14" Margin="20,0,0,0" Foreground="#E67E22" FontWeight="SemiBold"/>
+                    </StackPanel>
+
+                    <Grid Grid.Row="1">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+
+                        <!-- Blocked Domains -->
+                        <GroupBox Header="Blocked Websites / Domains" Margin="0,0,10,0">
+                            <Grid Margin="10">
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="*"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+
+                                <ListBox x:Name="LstBlockedDomains" Grid.Row="0" Margin="0,0,0,10"/>
+
+                                <Grid Grid.Row="1">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox x:Name="TxtNewDomain" Height="28" VerticalContentAlignment="Center"/>
+                                    <Button Grid.Column="1" Content="Add" Click="BtnAddDomain_Click" Width="50" Height="28" Margin="5,0,5,0"/>
+                                    <Button Grid.Column="2" Content="Remove" Click="BtnRemoveDomain_Click" Width="65" Height="28" Background="#E74C3C" Foreground="White"/>
+                                </Grid>
+                            </Grid>
+                        </GroupBox>
+
+                        <!-- Blocked Keywords -->
+                        <GroupBox Grid.Column="1" Header="Blocked Keywords / Words" Margin="10,0,0,0">
+                            <Grid Margin="10">
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="*"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+
+                                <ListBox x:Name="LstBlockedKeywords" Grid.Row="0" Margin="0,0,0,10"/>
+
+                                <Grid Grid.Row="1">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox x:Name="TxtNewKeyword" Height="28" VerticalContentAlignment="Center"/>
+                                    <Button Grid.Column="1" Content="Add" Click="BtnAddKeyword_Click" Width="50" Height="28" Margin="5,0,5,0"/>
+                                    <Button Grid.Column="2" Content="Remove" Click="BtnRemoveKeyword_Click" Width="65" Height="28" Background="#E74C3C" Foreground="White"/>
+                                </Grid>
+                            </Grid>
+                        </GroupBox>
+                    </Grid>
+                </Grid>
+            </TabItem>
+
+            <!-- Tab 4: Auto-Login & Deployment -->
+            <TabItem Header="Auto-Login &amp; Deployment" FontSize="14" Padding="15,8">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="20">
+                    <StackPanel Orientation="Vertical">
+                        <TextBlock Text="Windows Kiosk Auto-Login Setup" FontSize="18" FontWeight="Bold" Foreground="#1A252F" Margin="0,0,0,10"/>
+                        <TextBlock Text="On a hotel business center computer, Windows should automatically log in as a restricted 'KioskUser' account when powered on." 
+                                   TextWrapping="Wrap" Foreground="#555" Margin="0,0,0,15"/>
+
+                        <GroupBox Header="Windows Auto-Login Setup &amp; Account Helper" Margin="0,0,0,20">
+                            <StackPanel Orientation="Vertical" Margin="15">
+                                <Grid Margin="0,0,0,15">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="160"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="Auto"/>
+                                    </Grid.RowDefinitions>
+
+                                    <TextBlock Text="Kiosk Account Username:" VerticalAlignment="Center" Margin="0,5"/>
+                                    <TextBox x:Name="TxtAutoLoginUser" Grid.Column="1" Height="30" Text="KioskUser" VerticalContentAlignment="Center" Margin="0,5"/>
+
+                                    <TextBlock Grid.Row="1" Text="Kiosk Account Password:" VerticalAlignment="Center" Margin="0,5"/>
+                                    <PasswordBox x:Name="TxtAutoLoginPass" Grid.Row="1" Grid.Column="1" Height="30" Margin="0,5"/>
+                                </Grid>
+
+                                <WrapPanel Orientation="Horizontal" Margin="0,0,0,5">
+                                    <Button Content="⚡ Enable Auto-Login &amp; Auto-Start (1-Click)" Click="BtnApplyAutoLoginDirect_Click" 
+                                            Height="34" Padding="15,0" Margin="0,0,10,10" Background="#27AE60" Foreground="White" FontWeight="Bold" BorderThickness="0"/>
+                                    
+                                    <Button Content="🚀 Create Startup Shortcut Only" Click="BtnCreateStartupShortcut_Click" 
+                                            Height="34" Padding="15,0" Margin="0,0,10,10" Background="#8E44AD" Foreground="White" FontWeight="Bold" BorderThickness="0"/>
+
+                                    <Button Content="👤 Create Windows 'KioskUser' Account" Click="BtnCreateKioskUserAccount_Click" 
+                                            Height="34" Padding="15,0" Margin="0,0,10,10" Background="#2980B9" Foreground="White" FontWeight="Bold" BorderThickness="0"/>
+
+                                    <Button Content="📄 Export .reg File" Click="BtnGenAutoLoginReg_Click" 
+                                            Height="34" Padding="12,0" Margin="0,0,10,10" Background="#34495E" Foreground="White" BorderThickness="0"/>
+
+                                    <Button Content="❌ Disable Auto-Login" Click="BtnDisableAutoLoginReg_Click" 
+                                            Height="34" Padding="12,0" Margin="0,0,10,10" Background="#7F8C8D" Foreground="White" BorderThickness="0"/>
+                                </WrapPanel>
+                            </StackPanel>
+                        </GroupBox>
+
+                        <GroupBox Header="Production Deployment Instructions">
+                            <StackPanel Orientation="Vertical" Margin="15">
+                                <TextBlock Text="Steps for Hotel PC Deployment:" FontWeight="Bold" Margin="0,0,0,5"/>
+                                <TextBlock Text="1. Create a standard local Windows user account (e.g. 'KioskUser')." Margin="10,2"/>
+                                <TextBlock Text="2. Place KioskBiz.exe in C:\Program Files\KioskBiz\ and add a shortcut to the KioskUser Startup folder." Margin="10,2"/>
+                                <TextBlock Text="3. Run the generated Auto-Login .reg file to enable Windows AutoAdminLogon." Margin="10,2"/>
+                                <TextBlock Text="4. In KioskBiz Admin Settings, enable 'Lockdown Mode' to block desktop and hotkeys." Margin="10,2"/>
+                            </StackPanel>
+                        </GroupBox>
+
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+        </TabControl>
+
+        <!-- Bottom Action Bar -->
+        <Border Grid.Row="2" Margin="0,15,0,0">
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                <Button Content="Cancel" Width="100" Height="36" Click="BtnCancel_Click" Margin="0,0,10,0"
+                        Background="#BDC3C7" Foreground="#333" BorderThickness="0"/>
+                <Button Content="Save Settings" Width="140" Height="36" Click="BtnSave_Click"
+                        Background="#27AE60" Foreground="White" FontWeight="Bold" BorderThickness="0"/>
+            </StackPanel>
+        </Border>
+    </Grid>
+</Window>
