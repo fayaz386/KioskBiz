@@ -517,6 +517,7 @@ const server = http.createServer(async (req, res) => {
                     localIp: payload.localIp || existing.info.localIp || '',
                     ipAddress: remoteIp,
                     lockdownEnabled: payload.lockdownEnabled ?? payload.LockdownEnabled ?? false,
+                    blockBrowserDownloads: payload.blockBrowserDownloads ?? existing.info.blockBrowserDownloads ?? true,
                     screenSaverActive: payload.screenSaverActive ?? false,
                     allowRemoteLiveView: payload.allowRemoteLiveView ?? true,
                     syncIntervalMinutes,

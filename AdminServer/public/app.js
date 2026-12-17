@@ -710,6 +710,7 @@ function openConfigModal(kioskId) {
     document.getElementById('cfgSyncInterval').value = k.syncIntervalMinutes || 30;
     document.getElementById('cfgIdleTimeout').value = k.idleTimeoutSeconds || 240;
     document.getElementById('cfgEnableScreensaver').checked = k.enableScreenSaver !== false;
+    document.getElementById('cfgBlockDownloads').checked = k.blockBrowserDownloads !== false;
     document.getElementById('cfgLockdown').checked = !!k.lockdownEnabled;
     document.getElementById('configModal').classList.remove('hidden');
 }
@@ -727,6 +728,7 @@ async function submitConfigUpdate() {
         syncIntervalMinutes: Math.max(1, Math.min(1440, parseInt(document.getElementById('cfgSyncInterval').value, 10) || 30)),
         idleTimeoutSeconds: parseInt(document.getElementById('cfgIdleTimeout').value, 10) || 240,
         enableScreenSaver: document.getElementById('cfgEnableScreensaver').checked,
+        blockBrowserDownloads: document.getElementById('cfgBlockDownloads').checked,
         lockdownModeEnabled: document.getElementById('cfgLockdown').checked
     };
 

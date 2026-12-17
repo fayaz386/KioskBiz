@@ -174,8 +174,6 @@ namespace KioskBiz.Services
                 ("Microsoft Excel", @"C:\Program Files\Microsoft Office\root\Office16\EXCEL.EXE", "Office & Documents"),
                 ("Adobe Acrobat Reader", @"C:\Program Files\Adobe\Acrobat Reader DC\Reader\AcroRd32.exe", "Office & Documents"),
                 ("Adobe Acrobat", @"C:\Program Files\Adobe\Acrobat DC\Acrobat\Acrobat.exe", "Office & Documents"),
-                ("Google Chrome", @"C:\Program Files\Google\Chrome\Application\chrome.exe", "Web Browsers"),
-                ("Mozilla Firefox", @"C:\Program Files\Mozilla Firefox\firefox.exe", "Web Browsers"),
                 ("Solitaire", "https://worldofsolitaire.com/", "Games"),
                 ("Minesweeper", "https://minesweeperonline.com/", "Games"),
                 ("Sudoku", "https://sudoku.com/", "Games"),

@@ -196,10 +196,11 @@ namespace KioskBiz
                 TaskbarSecurityHelper.SetTaskbarVisible(true);
                 _processSupervisor.SetDriveBlockActive(false);
                 DriveSecurityHelper.SetDriveAccessBlocked(false, out _);
+                DriveSecurityHelper.SetExternalBrowserDownloadsBlocked(false);
             }
             else if (_settings.LockdownModeEnabled)
             {
-                // KioskUser account: Enforce full kiosk lockdown, hide taskbar, suppress Windows notifications, and block Save As
+                // KioskUser account: Enforce full kiosk lockdown, hide taskbar, suppress Windows notifications, and block Save As / downloads
                 WindowStyle = WindowStyle.None;
                 WindowState = WindowState.Maximized;
                 ResizeMode = ResizeMode.NoResize;
@@ -208,6 +209,7 @@ namespace KioskBiz
                 _keyboardHook.EnableLockdown(true);
                 TaskbarSecurityHelper.SetTaskbarVisible(false);
                 DriveSecurityHelper.SetWindowsNotificationsDisabled(true);
+                DriveSecurityHelper.SetExternalBrowserDownloadsBlocked(_settings.BlockBrowserDownloads);
                 _processSupervisor.SetDriveBlockActive(_settings.BlockDriveAccess);
                 if (_settings.BlockDriveAccess)
                 {
@@ -224,6 +226,7 @@ namespace KioskBiz
                 ShowInTaskbar = true;
                 _keyboardHook.EnableLockdown(false);
                 TaskbarSecurityHelper.SetTaskbarVisible(true);
+                DriveSecurityHelper.SetExternalBrowserDownloadsBlocked(_settings.BlockBrowserDownloads);
             }
 
             // Start/Update Central Management Sync
@@ -256,6 +259,12 @@ namespace KioskBiz
             {
                 // 1. Close any launched external processes (documents, apps, games, LibreOffice, Acrobat)
                 _processSupervisor.CloseAllTrackedProcesses();
+
+                // 1b. Wipe any files left in KioskUser's Downloads folder (never touches Admin CORP account)
+                if (_settings.AutoResetDownloads)
+                {
+                    DriveSecurityHelper.ClearGuestDownloadsFolder();
+                }
 
                 // 2. Clear browser cache, cookies, history, local storage & navigate to Home Page
                 await MainBrowserControl.ClearSessionAsync();

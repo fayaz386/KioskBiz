@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Security.Principal;
 using Microsoft.Win32;
 
@@ -151,6 +152,64 @@ namespace KioskBiz.Services
                     {
                         scoobeKey?.SetValue("ScoobeSystemSettingEnabled", 0, RegistryValueKind.DWord);
                     }
+                }
+            }
+            catch { }
+        }
+
+        public static void SetExternalBrowserDownloadsBlocked(bool block)
+        {
+            string[] policyPaths = new[]
+            {
+                @"Software\Policies\Google\Chrome",
+                @"Software\Policies\Microsoft\Edge"
+            };
+
+            foreach (string path in policyPaths)
+            {
+                try
+                {
+                    using (RegistryKey? key = Registry.CurrentUser.CreateSubKey(path))
+                    {
+                        if (key == null) continue;
+                        if (block)
+                        {
+                            // 3 = Block all downloads in Chrome & Edge
+                            key.SetValue("DownloadRestrictions", 3, RegistryValueKind.DWord);
+                            key.SetValue("AllowFileSelectionDialogs", 0, RegistryValueKind.DWord);
+                        }
+                        else
+                        {
+                            key.DeleteValue("DownloadRestrictions", false);
+                            key.DeleteValue("AllowFileSelectionDialogs", false);
+                        }
+                    }
+                }
+                catch { }
+            }
+        }
+
+        public static void ClearGuestDownloadsFolder()
+        {
+            // Safety guard: NEVER clear the Administrator (CORP) Downloads folder!
+            if (IsAdminUserLoggedOn()) return;
+
+            try
+            {
+                string downloadsDir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                    "Downloads");
+
+                if (!Directory.Exists(downloadsDir)) return;
+
+                foreach (string file in Directory.GetFiles(downloadsDir))
+                {
+                    try { File.Delete(file); } catch { }
+                }
+
+                foreach (string dir in Directory.GetDirectories(downloadsDir))
+                {
+                    try { Directory.Delete(dir, recursive: true); } catch { }
                 }
             }
             catch { }

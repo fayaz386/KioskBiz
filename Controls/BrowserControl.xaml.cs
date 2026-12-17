@@ -76,6 +76,7 @@ namespace KioskBiz.Controls
                 core.DownloadStarting += CoreWebView2_DownloadStarting;
                 core.PermissionRequested += CoreWebView2_PermissionRequested;
                 core.NewWindowRequested += CoreWebView2_NewWindowRequested;
+                core.ContextMenuRequested += CoreWebView2_ContextMenuRequested;
 
                 // Intercept Google promo callout requests & Edge client-hint headers
                 core.AddWebResourceRequestedFilter("*://*.google.com/*", CoreWebView2WebResourceContext.All);
@@ -154,6 +155,33 @@ namespace KioskBiz.Controls
             catch { }
         }
 
+        private void CoreWebView2_ContextMenuRequested(object? sender, CoreWebView2ContextMenuRequestedEventArgs e)
+        {
+            if (!_settings.BlockBrowserDownloads) return;
+
+            try
+            {
+                // Remove all save/download/inspect items from right-click menu while preserving Copy, Paste, Print, Back, Forward
+                for (int i = e.MenuItems.Count - 1; i >= 0; i--)
+                {
+                    string name = (e.MenuItems[i].Name ?? string.Empty).ToLowerInvariant();
+                    if (name.Contains("save") ||
+                        name.Contains("download") ||
+                        name.Contains("inspect") ||
+                        name.Contains("viewsource") ||
+                        name.Contains("devtools") ||
+                        name.Contains("openlinkinnewwindow") ||
+                        name.Contains("createqrcode") ||
+                        name.Contains("share") ||
+                        name.Contains("webcapture"))
+                    {
+                        e.MenuItems.RemoveAt(i);
+                    }
+                }
+            }
+            catch { }
+        }
+
         private void CoreWebView2_PermissionRequested(object? sender, CoreWebView2PermissionRequestedEventArgs e)
         {
             // Silently deny notifications, geolocation, camera, mic, etc. so no browser permission popups appear
@@ -224,6 +252,17 @@ namespace KioskBiz.Controls
         {
             return @"
 (function() {
+    // 0. Block Ctrl+S (Save Page As) shortcut on kiosk browser
+    try {
+        window.addEventListener('keydown', function(e) {
+            if ((e.ctrlKey || e.metaKey) && (e.key === 's' || e.key === 'S')) {
+                e.preventDefault();
+                e.stopImmediatePropagation();
+                return false;
+            }
+        }, true);
+    } catch (e) {}
+
     // 1. Completely disable browser Notification API prompts
     try {
         if ('Notification' in window) {

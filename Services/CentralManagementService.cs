@@ -24,6 +24,7 @@ namespace KioskBiz.Services
         public string loggedInUser { get; set; } = Environment.UserName;
         public string localIp { get; set; } = string.Empty;
         public bool lockdownEnabled { get; set; }
+        public bool blockBrowserDownloads { get; set; } = true;
         public bool screenSaverActive { get; set; }
         public bool allowRemoteLiveView { get; set; } = true;
         public int syncIntervalMinutes { get; set; } = 30;
@@ -390,6 +391,7 @@ namespace KioskBiz.Services
                     loggedInUser = Environment.UserName,
                     localIp = GetLocalIPv4(),
                     lockdownEnabled = _settings.LockdownModeEnabled,
+                    blockBrowserDownloads = _settings.BlockBrowserDownloads,
                     screenSaverActive = _isScreenSaverActive,
                     allowRemoteLiveView = _settings.AllowRemoteLiveView,
                     syncIntervalMinutes = intervalMinutes,
@@ -524,6 +526,13 @@ namespace KioskBiz.Services
                     (lm.ValueKind == JsonValueKind.True || lm.ValueKind == JsonValueKind.False))
                 {
                     _settings.LockdownModeEnabled = lm.GetBoolean();
+                    updated = true;
+                }
+
+                if (updateObj.TryGetProperty("blockBrowserDownloads", out var bbd) &&
+                    (bbd.ValueKind == JsonValueKind.True || bbd.ValueKind == JsonValueKind.False))
+                {
+                    _settings.BlockBrowserDownloads = bbd.GetBoolean();
                     updated = true;
                 }
 
