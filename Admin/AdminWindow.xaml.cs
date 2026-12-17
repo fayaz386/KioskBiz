@@ -201,7 +201,11 @@ namespace KioskBiz.Admin
             _settings.AutoLoginUsername = TxtAutoLoginUser.Text.Trim();
 
             // Save via ConfigService
-            _configService.SaveConfig(_settings);
+            if (!_configService.SaveConfig(_settings, out string saveError))
+            {
+                MessageBox.Show($"Unable to save settings to disk:\n{saveError}", "Save Failed", MessageBoxButton.OK, MessageBoxImage.Error);
+                return;
+            }
             SettingsChanged = true;
 
             MessageBox.Show("Settings saved successfully!", "Configuration Saved", MessageBoxButton.OK, MessageBoxImage.Information);

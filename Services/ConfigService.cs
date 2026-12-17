@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Text.Json;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using KioskBiz.Models;
 
@@ -13,32 +14,66 @@ namespace KioskBiz.Services
         private static readonly string CommonAppDataDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), 
             "KioskBiz");
+        private static readonly string LocalAppDataDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "KioskBiz");
 
-        private string GetConfigFilePath()
+        private string GetGlobalConfigPath() => Path.Combine(CommonAppDataDir, ConfigFileName);
+        private string GetLocalUserConfigPath() => Path.Combine(LocalAppDataDir, ConfigFileName);
+        private string GetBaseDirConfigPath() => Path.Combine(AppDomain.CurrentDomain.BaseDirectory, ConfigFileName);
+
+        private void EnsureGlobalDirWritableByAllUsers()
         {
             try
             {
-                // Prioritize global ProgramData folder so all accounts (CORP & KioskUser) share exact settings
                 if (!Directory.Exists(CommonAppDataDir))
                 {
                     Directory.CreateDirectory(CommonAppDataDir);
                 }
-                return Path.Combine(CommonAppDataDir, ConfigFileName);
+
+                // When running with Administrator privileges, grant built-in Users (SID S-1-5-32-545)
+                // Modify permissions on C:\ProgramData\KioskBiz so KioskUser can also save Admin Settings cleanly.
+                if (DriveSecurityHelper.IsAdminUserLoggedOn())
+                {
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = "icacls.exe",
+                        Arguments = $"\"{CommonAppDataDir}\" /grant *S-1-5-32-545:(OI)(CI)M /T /C /Q",
+                        UseShellExecute = false,
+                        CreateNoWindow = true
+                    };
+                    using var p = Process.Start(psi);
+                    p?.WaitForExit(3000);
+                }
             }
-            catch
-            {
-                return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, ConfigFileName);
-            }
+            catch { }
         }
 
         public AppSettings LoadConfig()
         {
-            string configFilePath = GetConfigFilePath();
-            try
+            EnsureGlobalDirWritableByAllUsers();
+
+            // Check all candidate config locations and pick the most recently modified valid file.
+            // This ensures updates saved by either CORP (ProgramData) or KioskUser (ProgramData / LocalAppData) are always honored.
+            var candidates = new List<string>
             {
-                if (File.Exists(configFilePath))
+                GetGlobalConfigPath(),
+                GetLocalUserConfigPath(),
+                GetBaseDirConfigPath()
+            }
+            .Where(File.Exists)
+            .OrderByDescending(p =>
+            {
+                try { return File.GetLastWriteTimeUtc(p); }
+                catch { return DateTime.MinValue; }
+            })
+            .ToList();
+
+            foreach (string path in candidates)
+            {
+                try
                 {
-                    string json = File.ReadAllText(configFilePath);
+                    string json = File.ReadAllText(path);
                     var settings = JsonSerializer.Deserialize<AppSettings>(json);
                     if (settings != null)
                     {
@@ -46,26 +81,10 @@ namespace KioskBiz.Services
                         return settings;
                     }
                 }
-                else
+                catch (Exception ex)
                 {
-                    // Legacy check in BaseDirectory or AppData
-                    string baseConfigPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, ConfigFileName);
-                    if (File.Exists(baseConfigPath))
-                    {
-                        string json = File.ReadAllText(baseConfigPath);
-                        var settings = JsonSerializer.Deserialize<AppSettings>(json);
-                        if (settings != null)
-                        {
-                            EnsureDefaultApps(settings);
-                            SaveConfig(settings);
-                            return settings;
-                        }
-                    }
+                    Debug.WriteLine($"Error loading config from '{path}': {ex.Message}");
                 }
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine($"Error loading config: {ex.Message}");
             }
 
             var defaultSettings = new AppSettings();
@@ -74,34 +93,72 @@ namespace KioskBiz.Services
             return defaultSettings;
         }
 
-        public void SaveConfig(AppSettings settings)
+        public bool SaveConfig(AppSettings settings)
         {
-            string configFilePath = GetConfigFilePath();
+            return SaveConfig(settings, out _);
+        }
+
+        public bool SaveConfig(AppSettings settings, out string errorMessage)
+        {
+            errorMessage = string.Empty;
+            var options = new JsonSerializerOptions { WriteIndented = true };
+            string json = JsonSerializer.Serialize(settings, options);
+
+            bool savedGlobal = false;
+            bool savedLocal = false;
+            var errors = new List<string>();
+
+            // 1. Try primary global ProgramData path (shared across CORP & KioskUser)
             try
             {
-                string dir = Path.GetDirectoryName(configFilePath) ?? CommonAppDataDir;
-                if (!Directory.Exists(dir))
+                EnsureGlobalDirWritableByAllUsers();
+                if (!Directory.Exists(CommonAppDataDir))
                 {
-                    Directory.CreateDirectory(dir);
+                    Directory.CreateDirectory(CommonAppDataDir);
                 }
-
-                var options = new JsonSerializerOptions { WriteIndented = true };
-                string json = JsonSerializer.Serialize(settings, options);
-                
-                // Write to ProgramData primary config file
-                File.WriteAllText(configFilePath, json);
-
-                // Sync to BaseDirectory config file as well
-                string baseConfigPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, ConfigFileName);
-                if (configFilePath != baseConfigPath)
-                {
-                    try { File.WriteAllText(baseConfigPath, json); } catch { }
-                }
+                File.WriteAllText(GetGlobalConfigPath(), json);
+                savedGlobal = true;
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine($"Error saving config: {ex.Message}");
+                errors.Add($"ProgramData: {ex.Message}");
+                Debug.WriteLine($"Error saving global config: {ex.Message}");
             }
+
+            // 2. Always sync to current user's LocalAppData as writable fallback (always writable by KioskUser!)
+            try
+            {
+                if (!Directory.Exists(LocalAppDataDir))
+                {
+                    Directory.CreateDirectory(LocalAppDataDir);
+                }
+                File.WriteAllText(GetLocalUserConfigPath(), json);
+                savedLocal = true;
+            }
+            catch (Exception ex)
+            {
+                errors.Add($"LocalAppData: {ex.Message}");
+                Debug.WriteLine($"Error saving local user config: {ex.Message}");
+            }
+
+            // 3. Best-effort sync to BaseDirectory if writable
+            try
+            {
+                string baseConfigPath = GetBaseDirConfigPath();
+                if (!baseConfigPath.Equals(GetGlobalConfigPath(), StringComparison.OrdinalIgnoreCase))
+                {
+                    File.WriteAllText(baseConfigPath, json);
+                }
+            }
+            catch { }
+
+            if (!savedGlobal && !savedLocal)
+            {
+                errorMessage = string.Join("\n", errors);
+                return false;
+            }
+
+            return true;
         }
 
         public List<AllowedApp> AutoDetectInstalledApps()
