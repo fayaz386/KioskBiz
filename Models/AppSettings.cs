@@ -33,6 +33,7 @@ namespace KioskBiz.Models
         public string CentralApiKey { get; set; } = "kioskbiz-secret-2026";
         public bool CentralSyncEnabled { get; set; } = true;
         public bool AllowRemoteLiveView { get; set; } = true;
+        public int SyncIntervalMinutes { get; set; } = 30; // Default: check in & update screen every 30 minutes
         public string HotelName { get; set; } = "Holiday Inn & Suites Mississauga West - Meadowvale";
         public string LogoImagePath { get; set; } = "Assets/hotel_logo.png";
         public bool LockdownModeEnabled { get; set; } = false; // Dev mode defaults to false so it won't trap keys on dev machine

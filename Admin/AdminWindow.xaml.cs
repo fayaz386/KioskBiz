@@ -46,6 +46,7 @@ namespace KioskBiz.Admin
             TxtKioskDisplayName.Text = string.IsNullOrWhiteSpace(_settings.KioskDisplayName) ? Environment.MachineName : _settings.KioskDisplayName;
             TxtCentralServerUrl.Text = _settings.CentralServerUrl;
             TxtCentralApiKey.Text = _settings.CentralApiKey;
+            TxtSyncIntervalMinutes.Text = (_settings.SyncIntervalMinutes > 0 ? _settings.SyncIntervalMinutes : 30).ToString();
             ChkAllowLiveView.IsChecked = _settings.AllowRemoteLiveView;
             TxtKioskId.Text = _settings.KioskId;
 
@@ -150,6 +151,14 @@ namespace KioskBiz.Admin
             _settings.KioskDisplayName = string.IsNullOrWhiteSpace(TxtKioskDisplayName.Text) ? Environment.MachineName : TxtKioskDisplayName.Text.Trim();
             _settings.CentralServerUrl = TxtCentralServerUrl.Text.Trim();
             _settings.CentralApiKey = TxtCentralApiKey.Text.Trim();
+            if (int.TryParse(TxtSyncIntervalMinutes.Text, out int syncMins) && syncMins >= 1 && syncMins <= 1440)
+            {
+                _settings.SyncIntervalMinutes = syncMins;
+            }
+            else
+            {
+                _settings.SyncIntervalMinutes = 30;
+            }
             _settings.AllowRemoteLiveView = ChkAllowLiveView.IsChecked == true;
 
             // USB Storage & Drive & Download Security

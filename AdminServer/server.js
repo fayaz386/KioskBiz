@@ -10,14 +10,28 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const CONFIG_FILE = path.join(DATA_DIR, 'portal_config.json');
 const KIOSKS_FILE = path.join(DATA_DIR, 'kiosks.json');
 const EVENTS_FILE = path.join(DATA_DIR, 'events.json');
+const SCREENS_DIR = path.join(DATA_DIR, 'screens');
 
-const ONLINE_THRESHOLD_MS = 20000; // Offline if no heartbeat for 20s
 const MAX_SCREEN_BYTES = 3 * 1024 * 1024; // 3 MB safety limit
 const MAX_EVENTS = 250;
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 
 if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
+}
+if (!fs.existsSync(SCREENS_DIR)) {
+    fs.mkdirSync(SCREENS_DIR, { recursive: true });
+}
+
+function getOnlineThresholdMs(kioskInfo) {
+    const mins = Math.max(1, parseInt(kioskInfo?.syncIntervalMinutes || portalConfig?.defaultSyncIntervalMinutes || 30, 10));
+    // Stay online for 2 full intervals + 2 minutes grace before marking Offline
+    return (mins * 2 + 2) * 60 * 1000;
+}
+
+function getSafeScreenFilePath(kioskId) {
+    const safeId = String(kioskId || 'unknown').replace(/[^a-zA-Z0-9_-]/g, '_');
+    return path.join(SCREENS_DIR, `${safeId}.jpg`);
 }
 
 // ---------- Password Hashing & Portal Config ----------
@@ -51,10 +65,12 @@ function loadPortalConfig() {
             adminUsername: process.env.ADMIN_USER || 'admin',
             adminPasswordHash: hashPassword(process.env.ADMIN_PASS || 'admin123'),
             kioskApiKey: process.env.KIOSK_API_KEY || 'kioskbiz-secret-2026',
+            defaultSyncIntervalMinutes: parseInt(process.env.SYNC_INTERVAL_MINUTES || '30', 10) || 30,
             createdAt: new Date().toISOString()
         };
         savePortalConfig(cfg);
     } else {
+        if (!cfg.defaultSyncIntervalMinutes) cfg.defaultSyncIntervalMinutes = 30;
         // Allow environment variables to override on live servers if explicitly supplied
         if (process.env.ADMIN_USER) cfg.adminUsername = process.env.ADMIN_USER;
         if (process.env.ADMIN_PASS) cfg.adminPasswordHash = hashPassword(process.env.ADMIN_PASS);
@@ -96,6 +112,20 @@ function loadPersistedData() {
                             liveViewUntil: 0,
                             lastThumbAt: 0
                         });
+                        // Restore last saved screen snapshot from disk if available
+                        const screenFile = getSafeScreenFilePath(item.kioskId);
+                        if (fs.existsSync(screenFile)) {
+                            try {
+                                const buf = fs.readFileSync(screenFile);
+                                const stat = fs.statSync(screenFile);
+                                screenFrames.set(item.kioskId, {
+                                    buffer: buf,
+                                    updatedAt: stat.mtimeMs,
+                                    mode: 'interval',
+                                    sizeBytes: buf.length
+                                });
+                            } catch { }
+                        }
                     }
                 }
             }
@@ -149,16 +179,17 @@ loadPersistedData();
 setInterval(() => {
     const now = Date.now();
     for (const [, data] of kiosks.entries()) {
-        if (data.wasOnline && (now - data.lastSeenMs) >= ONLINE_THRESHOLD_MS) {
+        const thresholdMs = getOnlineThresholdMs(data.info);
+        if (data.wasOnline && (now - data.lastSeenMs) >= thresholdMs) {
             data.wasOnline = false;
-            logEvent('offline', data.info.kioskName || data.info.machineName, 'Kiosk went offline (missed heartbeat).');
+            logEvent('offline', data.info.kioskName || data.info.machineName, `Kiosk went offline (missed scheduled ${data.info.syncIntervalMinutes || 30}m check-in).`);
         }
     }
     // Prune expired admin sessions
     for (const [token, sess] of sessions.entries()) {
         if (sess.expiresAt < now) sessions.delete(token);
     }
-}, 5000);
+}, 30000);
 
 // ---------- HTTP Helpers ----------
 
@@ -306,7 +337,7 @@ const server = http.createServer(async (req, res) => {
         const now = Date.now();
         let online = 0;
         for (const [, d] of kiosks.entries()) {
-            if ((now - d.lastSeenMs) < ONLINE_THRESHOLD_MS) online++;
+            if ((now - d.lastSeenMs) < getOnlineThresholdMs(d.info)) online++;
         }
         return sendJson(res, 200, { status: 'ok', totalKiosks: kiosks.size, onlineKiosks: online, serverTime: new Date().toISOString() });
     }
@@ -331,7 +362,7 @@ const server = http.createServer(async (req, res) => {
             }
 
             try {
-                const payload = await readJsonBody(req);
+                const payload = await readJsonBody(req, MAX_SCREEN_BYTES + 256 * 1024);
                 const kioskId = String(payload.kioskId || payload.KioskId || '').trim();
                 if (!kioskId) {
                     return sendJson(res, 400, { success: false, error: 'kioskId is required' });
@@ -355,6 +386,7 @@ const server = http.createServer(async (req, res) => {
                 }
 
                 const displayName = existing.info.customLabel || payload.kioskName || payload.machineName || payload.MachineName || 'Unknown PC';
+                const syncIntervalMinutes = Math.max(1, Math.min(1440, parseInt(payload.syncIntervalMinutes || existing.info.syncIntervalMinutes || portalConfig.defaultSyncIntervalMinutes || 30, 10)));
 
                 existing.info = {
                     ...existing.info,
@@ -370,6 +402,7 @@ const server = http.createServer(async (req, res) => {
                     lockdownEnabled: payload.lockdownEnabled ?? payload.LockdownEnabled ?? false,
                     screenSaverActive: payload.screenSaverActive ?? false,
                     allowRemoteLiveView: payload.allowRemoteLiveView ?? true,
+                    syncIntervalMinutes,
                     activeTab: payload.activeTab || 'Web Browser',
                     currentUrl: payload.currentUrl || payload.CurrentUrl || '',
                     homePageUrl: payload.homePageUrl || existing.info.homePageUrl || 'https://www.google.ca',
@@ -377,14 +410,30 @@ const server = http.createServer(async (req, res) => {
                     enableScreenSaver: payload.enableScreenSaver ?? existing.info.enableScreenSaver ?? true,
                     uptimeMinutes: payload.uptimeMinutes ?? 0,
                     memoryUsageMb: payload.memoryUsageMb ?? 0,
-                    version: payload.version || payload.Version || '2.0.0',
+                    version: payload.version || payload.Version || '2.1.0',
                     lastSeen: new Date(now).toISOString()
                 };
 
+                // Save embedded JPEG screenshot directly from the single heartbeat request
+                if (typeof payload.screenshotBase64 === 'string' && payload.screenshotBase64.length > 100) {
+                    try {
+                        const imgBuf = Buffer.from(payload.screenshotBase64, 'base64');
+                        if (imgBuf.length > 100 && imgBuf.length <= MAX_SCREEN_BYTES) {
+                            screenFrames.set(kioskId, {
+                                buffer: imgBuf,
+                                updatedAt: now,
+                                mode: 'interval',
+                                sizeBytes: imgBuf.length
+                            });
+                            fs.writeFile(getSafeScreenFilePath(kioskId), imgBuf, () => { });
+                        }
+                    } catch { }
+                }
+
                 if (isNew) {
-                    logEvent('online', displayName, `New kiosk registered from ${remoteIp} (${existing.info.machineName}).`);
+                    logEvent('online', displayName, `New kiosk registered from ${remoteIp} (${existing.info.machineName}, interval ${syncIntervalMinutes}m).`);
                 } else if (!existing.wasOnline) {
-                    logEvent('online', displayName, `Kiosk came back online (${remoteIp}).`);
+                    logEvent('online', displayName, `Kiosk checked in online (${remoteIp}).`);
                 }
 
                 existing.lastSeenMs = now;
@@ -393,18 +442,13 @@ const server = http.createServer(async (req, res) => {
                 scheduleSaveKiosks();
 
                 const liveViewRequested = (now < existing.liveViewUntil || now < liveWallUntil);
-                const frame = screenFrames.get(kioskId);
-                const thumbnailRequested = !liveViewRequested && (!frame || (now - frame.updatedAt) > 30000) && (now - existing.lastThumbAt) > 25000;
-                if (thumbnailRequested) {
-                    existing.lastThumbAt = now;
-                }
 
                 const responseData = {
                     success: true,
                     command: existing.queuedCommand || null,
                     configUpdate: existing.queuedConfig || null,
                     liveViewRequested,
-                    thumbnailRequested
+                    thumbnailRequested: false
                 };
 
                 existing.queuedCommand = null;
@@ -442,6 +486,7 @@ const server = http.createServer(async (req, res) => {
                 mode,
                 sizeBytes: buffer.length
             });
+            fs.writeFile(getSafeScreenFilePath(kioskId), buffer, () => { });
 
             const k = kiosks.get(kioskId);
             if (k) {
@@ -524,10 +569,12 @@ const server = http.createServer(async (req, res) => {
             const now = Date.now();
             const list = [];
             for (const [id, data] of kiosks.entries()) {
-                const isOnline = (now - data.lastSeenMs) < ONLINE_THRESHOLD_MS;
+                const isOnline = (now - data.lastSeenMs) < getOnlineThresholdMs(data.info);
                 const frame = screenFrames.get(id);
+                const intervalMins = data.info.syncIntervalMinutes || portalConfig.defaultSyncIntervalMinutes || 30;
                 list.push({
                     ...data.info,
+                    syncIntervalMinutes: intervalMins,
                     displayName: data.info.customLabel || data.info.kioskName || data.info.machineName,
                     isOnline,
                     hasScreenFrame: !!frame,
@@ -617,6 +664,7 @@ const server = http.createServer(async (req, res) => {
             const name = k.info.customLabel || k.info.kioskName || k.info.machineName;
             kiosks.delete(kioskId);
             screenFrames.delete(kioskId);
+            try { fs.rmSync(getSafeScreenFilePath(kioskId), { force: true }); } catch { }
             scheduleSaveKiosks();
             logEvent('system', name, 'Removed kiosk from portal registry.');
             return sendJson(res, 200, { success: true });
@@ -691,6 +739,7 @@ const server = http.createServer(async (req, res) => {
             return sendJson(res, 200, {
                 adminUsername: portalConfig.adminUsername,
                 kioskApiKey: portalConfig.kioskApiKey,
+                defaultSyncIntervalMinutes: portalConfig.defaultSyncIntervalMinutes || 30,
                 port: PORT
             });
         }
@@ -698,7 +747,7 @@ const server = http.createServer(async (req, res) => {
         // POST /api/admin/settings
         if (req.method === 'POST' && pathname === '/api/admin/settings') {
             try {
-                const { adminUsername, newAdminPassword, kioskApiKey } = await readJsonBody(req);
+                const { adminUsername, newAdminPassword, kioskApiKey, defaultSyncIntervalMinutes } = await readJsonBody(req);
                 if (adminUsername && String(adminUsername).trim()) {
                     portalConfig.adminUsername = String(adminUsername).trim();
                 }
@@ -708,8 +757,12 @@ const server = http.createServer(async (req, res) => {
                 if (kioskApiKey && String(kioskApiKey).trim()) {
                     portalConfig.kioskApiKey = String(kioskApiKey).trim();
                 }
+                if (defaultSyncIntervalMinutes) {
+                    const m = Math.max(1, Math.min(1440, parseInt(defaultSyncIntervalMinutes, 10) || 30));
+                    portalConfig.defaultSyncIntervalMinutes = m;
+                }
                 savePortalConfig(portalConfig);
-                logEvent('system', 'Portal', 'Portal security settings updated.');
+                logEvent('system', 'Portal', 'Portal security & interval settings updated.');
                 return sendJson(res, 200, { success: true, message: 'Portal settings saved.' });
             } catch (err) {
                 return sendJson(res, 400, { success: false, error: err.message });

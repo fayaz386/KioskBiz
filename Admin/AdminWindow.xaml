@@ -115,6 +115,7 @@
                                     <RowDefinition Height="Auto"/>
                                     <RowDefinition Height="Auto"/>
                                     <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
                                 </Grid.RowDefinitions>
 
                                 <CheckBox x:Name="ChkCentralSync" Grid.ColumnSpan="3" Content="Enable Monitoring Portal Sync &amp; Remote Management" FontSize="14" FontWeight="Bold" Foreground="#2980B9" Margin="0,0,0,8"/>
@@ -123,16 +124,22 @@
                                 <TextBox x:Name="TxtKioskDisplayName" Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2" Height="30" VerticalContentAlignment="Center" Margin="0,5" ToolTip="Friendly name shown in the monitoring portal (e.g., Lobby Kiosk #1)"/>
 
                                 <TextBlock Grid.Row="2" Text="Monitoring Portal URL:" VerticalAlignment="Center" Margin="0,5"/>
-                                <TextBox x:Name="TxtCentralServerUrl" Grid.Row="2" Grid.Column="1" Height="30" VerticalContentAlignment="Center" Margin="0,5,6,5" ToolTip="e.g. http://localhost:5050 or https://kiosk.yourhotel.com"/>
+                                <TextBox x:Name="TxtCentralServerUrl" Grid.Row="2" Grid.Column="1" Height="30" VerticalContentAlignment="Center" Margin="0,5,6,5" ToolTip="e.g. http://localhost:5055 or https://your-domain.ngrok-free.dev"/>
                                 <Button Grid.Row="2" Grid.Column="2" x:Name="BtnTestCentralConnection" Content="🔌 Test Connection" Click="BtnTestCentralConnection_Click" Height="30" Padding="12,0" Margin="0,5" Background="#2980B9" Foreground="White" FontWeight="Bold" BorderThickness="0" Cursor="Hand"/>
 
                                 <TextBlock Grid.Row="3" Text="Portal Connection Key:" VerticalAlignment="Center" Margin="0,5"/>
                                 <TextBox x:Name="TxtCentralApiKey" Grid.Row="3" Grid.Column="1" Grid.ColumnSpan="2" Height="30" VerticalContentAlignment="Center" Margin="0,5" ToolTip="Must match the Kiosk Connection Key configured on the Monitoring Portal"/>
 
-                                <CheckBox x:Name="ChkAllowLiveView" Grid.Row="4" Grid.ColumnSpan="3" Content="Allow Admin Portal Live Screen View (Streams live screen only when an admin opens Live View)" FontSize="13" Margin="0,8,0,6"/>
+                                <TextBlock Grid.Row="4" Text="Update Interval (Mins):" VerticalAlignment="Center" Margin="0,5"/>
+                                <StackPanel Grid.Row="4" Grid.Column="1" Grid.ColumnSpan="2" Orientation="Horizontal" Margin="0,5">
+                                    <TextBox x:Name="TxtSyncIntervalMinutes" Width="80" Height="30" VerticalContentAlignment="Center" Padding="6,0" ToolTip="How often this kiosk checks in and sends a screen update (Default: 30 minutes)"/>
+                                    <TextBlock Text="minutes (Default: 30 mins — saves ngrok free quota)" VerticalAlignment="Center" Foreground="#666" FontSize="12" Margin="10,0,0,0"/>
+                                </StackPanel>
 
-                                <TextBlock Grid.Row="5" Text="Kiosk Hardware ID:" VerticalAlignment="Center" Margin="0,5"/>
-                                <TextBox x:Name="TxtKioskId" Grid.Row="5" Grid.Column="1" Grid.ColumnSpan="2" Height="30" VerticalContentAlignment="Center" IsReadOnly="True" Background="#F0F0F0" Margin="0,5"/>
+                                <CheckBox x:Name="ChkAllowLiveView" Grid.Row="5" Grid.ColumnSpan="3" Content="Send Screen Snapshot on Each Update &amp; Allow Admin Live View" FontSize="13" Margin="0,8,0,6"/>
+
+                                <TextBlock Grid.Row="6" Text="Kiosk Hardware ID:" VerticalAlignment="Center" Margin="0,5"/>
+                                <TextBox x:Name="TxtKioskId" Grid.Row="6" Grid.Column="1" Grid.ColumnSpan="2" Height="30" VerticalContentAlignment="Center" IsReadOnly="True" Background="#F0F0F0" Margin="0,5"/>
                             </Grid>
                         </GroupBox>
 

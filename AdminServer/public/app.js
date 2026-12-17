@@ -4,13 +4,13 @@ let pollTimer = null;
 
 // Live Modal state
 let liveModalKioskId = null;
-let liveModalPaused = false;
+let liveModalBurstActive = false;
 let liveModalTimer = null;
 let liveModalInFlight = false;
 let liveLastBlobUrl = null;
 
 // Live Wall state
-let wallPaused = false;
+let wallLiveBurstActive = false;
 let wallTimer = null;
 let wallInFlight = new Set();
 
@@ -154,8 +154,18 @@ function switchTab(tab) {
 
 function startPolling() {
     stopPolling();
-    pollTimer = setInterval(fetchKiosks, 3500);
+    const sel = document.getElementById('selPortalRefresh');
+    const sec = parseInt(sel ? sel.value : '60', 10);
+    if (sec > 0) {
+        pollTimer = setInterval(() => fetchKiosks(false), sec * 1000);
+    }
 }
+
+document.getElementById('selPortalRefresh').addEventListener('change', () => {
+    startPolling();
+    const sec = parseInt(document.getElementById('selPortalRefresh').value, 10);
+    showToast(sec === 0 ? 'Dashboard set to Manual Refresh (0 background requests).' : `Dashboard auto-refresh set to every ${sec >= 60 ? (sec / 60) + ' min' : sec + 's'}.`);
+});
 
 function stopPolling() {
     if (pollTimer) clearInterval(pollTimer);
@@ -163,15 +173,45 @@ function stopPolling() {
     stopLiveWall();
 }
 
-async function fetchKiosks() {
+async function fetchKiosks(showNotice = false) {
     try {
         const res = await apiFetch('/api/admin/kiosks');
         kiosksData = await res.json();
         renderDashboard();
-        if (activeTab === 'livewall') renderLiveWallStructure();
+        if (activeTab === 'livewall') {
+            renderLiveWallStructure();
+            refreshAllWallSnapshots(false);
+        }
         if (liveModalKioskId) updateLiveModalTelemetry();
+        if (showNotice) showToast('Dashboard refreshed.');
     } catch (err) {
         console.error('Error fetching kiosks:', err);
+    }
+}
+
+async function pushGlobalInterval() {
+    const mins = parseInt(document.getElementById('txtGlobalIntervalMins').value, 10);
+    if (!mins || mins < 1 || mins > 1440) {
+        return showToast('Enter a valid interval between 1 and 1440 minutes.');
+    }
+    if (!confirm(`Set check-in & screen update interval to every ${mins} minute(s) for ALL connected kiosks?\n\n(Note: Each kiosk will apply the new interval on its next check-in.)`)) {
+        return;
+    }
+    try {
+        const res = await apiFetch('/api/admin/config', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ kioskId: 'ALL', configUpdate: { syncIntervalMinutes: mins } })
+        });
+        const data = await res.json();
+        await apiFetch('/api/admin/settings', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ defaultSyncIntervalMinutes: mins })
+        });
+        showToast(data.message || `All kiosks updated to every ${mins} min.`);
+    } catch (err) {
+        showToast('Failed to update interval: ' + err.message);
     }
 }
 
@@ -242,7 +282,7 @@ function renderDashboard() {
             <td>${statusBadge}</td>
             <td>
                 <div class="kiosk-name">${escapeHtml(k.displayName)}</div>
-                <div class="kiosk-meta">${escapeHtml(k.machineName)} · v${escapeHtml(k.version || '2.0')}</div>
+                <div class="kiosk-meta">${escapeHtml(k.machineName)} · Every ${k.syncIntervalMinutes || 30}m</div>
             </td>
             <td>${escapeHtml(k.hotelName)}</td>
             <td>
@@ -278,19 +318,38 @@ document.getElementById('selWallCols').addEventListener('change', (e) => {
     grid.className = 'wall-grid' + (e.target.value !== '2' ? ` cols-${e.target.value}` : '');
 });
 
-document.getElementById('btnToggleWallPause').addEventListener('click', () => {
-    wallPaused = !wallPaused;
-    document.getElementById('btnToggleWallPause').textContent = wallPaused ? 'Resume Wall' : 'Pause Wall';
+document.getElementById('btnToggleWallLiveBurst').addEventListener('click', () => {
+    wallLiveBurstActive = !wallLiveBurstActive;
+    const btn = document.getElementById('btnToggleWallLiveBurst');
+    if (wallLiveBurstActive) {
+        btn.textContent = 'Stop Fast Live Burst';
+        btn.className = 'btn btn-red btn-sm';
+        pingAndRefreshWall();
+        clearInterval(wallTimer);
+        wallTimer = setInterval(pingAndRefreshWall, 3500);
+        showToast('Fast Live Burst enabled (3s). Remember to turn off when done to save ngrok quota.');
+    } else {
+        btn.textContent = 'Enable Fast Live Burst (3s)';
+        btn.className = 'btn btn-outline btn-sm';
+        clearInterval(wallTimer);
+        wallTimer = null;
+        showToast('Returned to scheduled interval snapshots.');
+    }
 });
 
 function startLiveWall() {
     stopLiveWall();
     renderLiveWallStructure();
-    pingAndRefreshWall();
-    wallTimer = setInterval(pingAndRefreshWall, 1500);
+    refreshAllWallSnapshots(false);
 }
 
 function stopLiveWall() {
+    wallLiveBurstActive = false;
+    const btn = document.getElementById('btnToggleWallLiveBurst');
+    if (btn) {
+        btn.textContent = 'Enable Fast Live Burst (3s)';
+        btn.className = 'btn btn-outline btn-sm';
+    }
     if (wallTimer) clearInterval(wallTimer);
     wallTimer = null;
 }
@@ -317,18 +376,17 @@ function renderLiveWallStructure() {
                     <span class="wall-status-slot"></span>
                 </div>
                 <div class="wall-screen" onclick="openLiveModal('${escapeHtml(k.kioskId)}')">
-                    <img class="wall-img hidden" alt="live screen">
-                    <div class="wall-placeholder">Waiting for live screen...</div>
+                    <img class="wall-img hidden" alt="kiosk screen">
+                    <div class="wall-placeholder">Waiting for first scheduled snapshot...</div>
                 </div>
                 <div class="wall-footer">
                     <span class="wall-url" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:65%;">—</span>
-                    <button class="btn btn-primary btn-sm" onclick="openLiveModal('${escapeHtml(k.kioskId)}')">Expand &amp; Control</button>
+                    <button class="btn btn-primary btn-sm" onclick="openLiveModal('${escapeHtml(k.kioskId)}')">View &amp; Control</button>
                 </div>
             </div>
         `).join('');
     }
 
-    // Update statuses & footers without flickering images
     kiosksData.forEach(k => {
         const card = grid.querySelector(`[data-wall-id="${CSS.escape(k.kioskId)}"]`);
         if (!card) return;
@@ -337,15 +395,26 @@ function renderLiveWallStructure() {
         badgeSlot.innerHTML = !k.isOnline
             ? '<span class="badge badge-offline">● Offline</span>'
             : k.screenSaverActive
-                ? '<span class="badge badge-idle">● Screensaver</span>'
-                : '<span class="badge badge-online">● LIVE</span>';
+                ? `<span class="badge badge-idle">● Screensaver · ${k.syncIntervalMinutes || 30}m</span>`
+                : `<span class="badge badge-online">● Online · ${k.syncIntervalMinutes || 30}m</span>`;
         const urlSlot = card.querySelector('.wall-url');
-        urlSlot.textContent = k.isOnline ? (k.currentUrl || k.activeTab || 'Online') : `Offline · Last seen ${formatTimeAgo(k.lastSeen)}`;
+        const ageTxt = k.lastFrameAt ? `Snapshot ${formatTimeAgo(k.lastFrameAt)}` : 'No snapshot yet';
+        urlSlot.textContent = k.isOnline ? `${ageTxt} · ${k.currentUrl || k.activeTab || ''}` : `Offline · Last seen ${formatTimeAgo(k.lastSeen)}`;
     });
 }
 
+function refreshAllWallSnapshots(showNotice = true) {
+    for (const k of kiosksData) {
+        if (!k.hasScreenFrame) continue;
+        if (wallInFlight.has(k.kioskId)) continue;
+        wallInFlight.add(k.kioskId);
+        refreshWallCardImage(k.kioskId, false).finally(() => wallInFlight.delete(k.kioskId));
+    }
+    if (showNotice) showToast('Wall snapshots refreshed.');
+}
+
 async function pingAndRefreshWall() {
-    if (wallPaused || activeTab !== 'livewall') return;
+    if (!wallLiveBurstActive || activeTab !== 'livewall') return;
     try {
         await apiFetch('/api/admin/live-ping', {
             method: 'POST',
@@ -358,15 +427,16 @@ async function pingAndRefreshWall() {
         if (!k.isOnline || !k.allowRemoteLiveView) continue;
         if (wallInFlight.has(k.kioskId)) continue;
         wallInFlight.add(k.kioskId);
-        refreshWallCardImage(k.kioskId).finally(() => wallInFlight.delete(k.kioskId));
+        refreshWallCardImage(k.kioskId, true).finally(() => wallInFlight.delete(k.kioskId));
     }
 }
 
-async function refreshWallCardImage(kioskId) {
+async function refreshWallCardImage(kioskId, liveMode = false) {
     const card = document.querySelector(`[data-wall-id="${CSS.escape(kioskId)}"]`);
     if (!card) return;
     try {
-        const res = await apiFetch(`/api/admin/kiosks/${encodeURIComponent(kioskId)}/screen?live=1&t=${Date.now()}`);
+        const url = `/api/admin/kiosks/${encodeURIComponent(kioskId)}/screen?${liveMode ? 'live=1&' : ''}t=${Date.now()}`;
+        const res = await apiFetch(url);
         if (!res.ok) return;
         const blob = await res.blob();
         const blobUrl = URL.createObjectURL(blob);
@@ -384,21 +454,23 @@ async function refreshWallCardImage(kioskId) {
 
 function openLiveModal(kioskId) {
     liveModalKioskId = kioskId;
-    liveModalPaused = false;
-    document.getElementById('btnLivePause').textContent = 'Pause';
+    liveModalBurstActive = false;
+    const btn = document.getElementById('btnLivePause');
+    btn.textContent = 'Start Live Burst (3s)';
+    btn.className = 'btn btn-outline btn-sm';
+    document.getElementById('liveModalBadge').innerHTML = 'SNAPSHOT VIEW';
     document.getElementById('liveModalImg').classList.add('hidden');
     document.getElementById('liveModalPlaceholder').classList.remove('hidden');
-    document.getElementById('liveFrameMeta').textContent = 'Requesting live stream from kiosk...';
+    document.getElementById('liveFrameMeta').textContent = 'Loading latest snapshot...';
     document.getElementById('liveModal').classList.remove('hidden');
 
     updateLiveModalTelemetry();
-    pollLiveModalFrame();
-    clearInterval(liveModalTimer);
-    liveModalTimer = setInterval(pollLiveModalFrame, 1000);
+    pollLiveModalFrame(false);
 }
 
 function closeLiveModal() {
     liveModalKioskId = null;
+    liveModalBurstActive = false;
     clearInterval(liveModalTimer);
     liveModalTimer = null;
     document.getElementById('liveModal').classList.add('hidden');
@@ -408,12 +480,29 @@ function closeLiveModal() {
     }
 }
 
-function toggleLivePause() {
-    liveModalPaused = !liveModalPaused;
-    document.getElementById('btnLivePause').textContent = liveModalPaused ? 'Resume' : 'Pause';
-    document.getElementById('liveModalBadge').innerHTML = liveModalPaused
-        ? 'PAUSED'
-        : '<span class="pulse-dot"></span> LIVE VIEW';
+function refreshLiveModalOnce() {
+    pollLiveModalFrame(false);
+    fetchKiosks(false);
+}
+
+function toggleLiveBurst() {
+    liveModalBurstActive = !liveModalBurstActive;
+    const btn = document.getElementById('btnLivePause');
+    if (liveModalBurstActive) {
+        btn.textContent = 'Stop Live Burst';
+        btn.className = 'btn btn-red btn-sm';
+        document.getElementById('liveModalBadge').innerHTML = '<span class="pulse-dot"></span> LIVE BURST (3s)';
+        pollLiveModalFrame(true);
+        clearInterval(liveModalTimer);
+        liveModalTimer = setInterval(() => pollLiveModalFrame(true), 3000);
+        showToast('Live Burst requested (starts on kiosk next check-in, streams every 3s while active).');
+    } else {
+        btn.textContent = 'Start Live Burst (3s)';
+        btn.className = 'btn btn-outline btn-sm';
+        document.getElementById('liveModalBadge').innerHTML = 'SNAPSHOT VIEW';
+        clearInterval(liveModalTimer);
+        liveModalTimer = null;
+    }
 }
 
 function toggleLiveFullscreen() {
@@ -444,6 +533,7 @@ function updateLiveModalTelemetry() {
         : k.screenSaverActive
             ? '<span style="color:#c4b5fd;">Screensaver Active</span>'
             : '<span style="color:#34d399;">Online · Active</span>';
+    document.getElementById('lvInterval').textContent = `Every ${k.syncIntervalMinutes || 30} min`;
     document.getElementById('lvMachine').textContent = k.machineName || '—';
     document.getElementById('lvHotel').textContent = k.hotelName || '—';
     document.getElementById('lvUser').textContent = k.loggedInUser || '—';
@@ -454,11 +544,11 @@ function updateLiveModalTelemetry() {
     document.getElementById('liveUrlFooter').textContent = k.currentUrl || '';
 }
 
-async function pollLiveModalFrame() {
-    if (!liveModalKioskId || liveModalPaused || liveModalInFlight) return;
+async function pollLiveModalFrame(liveMode = false) {
+    if (!liveModalKioskId || liveModalInFlight) return;
     liveModalInFlight = true;
     try {
-        const res = await apiFetch(`/api/admin/kiosks/${encodeURIComponent(liveModalKioskId)}/screen?live=1&t=${Date.now()}`);
+        const res = await apiFetch(`/api/admin/kiosks/${encodeURIComponent(liveModalKioskId)}/screen?${liveMode ? 'live=1&' : ''}t=${Date.now()}`);
         if (res.ok) {
             const updatedAt = parseInt(res.headers.get('X-Frame-Updated-At') || '0', 10);
             const blob = await res.blob();
@@ -470,15 +560,17 @@ async function pollLiveModalFrame() {
             if (liveLastBlobUrl) URL.revokeObjectURL(liveLastBlobUrl);
             liveLastBlobUrl = blobUrl;
 
-            const ageSec = updatedAt ? Math.max(0, Math.round((Date.now() - updatedAt) / 1000)) : 0;
+            const ageTxt = updatedAt ? formatTimeAgo(new Date(updatedAt).toISOString()) : 'Just now';
             const kb = Math.round(blob.size / 1024);
-            document.getElementById('liveFrameMeta').textContent = `Updated ${ageSec}s ago · ${kb} KB JPEG · ~1 FPS`;
+            document.getElementById('liveFrameMeta').textContent = `Snapshot captured ${ageTxt} · ${kb} KB JPEG${liveMode ? ' · Live Burst ON' : ' · Scheduled Interval Mode'}`;
         } else {
             const k = kiosksData.find(x => x.kioskId === liveModalKioskId);
             if (k && !k.isOnline) {
-                document.getElementById('liveFrameMeta').textContent = 'Kiosk is offline — waiting for reconnection...';
+                document.getElementById('liveFrameMeta').textContent = 'Kiosk is offline — waiting for next check-in...';
             } else if (k && !k.allowRemoteLiveView) {
-                document.getElementById('liveFrameMeta').textContent = 'Live View is disabled on this kiosk in Admin Settings.';
+                document.getElementById('liveFrameMeta').textContent = 'Screen snapshots are disabled on this kiosk in Admin Settings.';
+            } else {
+                document.getElementById('liveFrameMeta').textContent = 'No snapshot received yet. It will appear on the kiosk\'s next check-in.';
             }
         }
     } catch { }
@@ -556,6 +648,7 @@ function openConfigModal(kioskId) {
     document.getElementById('cfgDisplayName').value = k.displayName || '';
     document.getElementById('cfgHotelName').value = k.hotelName || '';
     document.getElementById('cfgHomePageUrl').value = k.homePageUrl || 'https://www.google.ca';
+    document.getElementById('cfgSyncInterval').value = k.syncIntervalMinutes || 30;
     document.getElementById('cfgIdleTimeout').value = k.idleTimeoutSeconds || 240;
     document.getElementById('cfgEnableScreensaver').checked = k.enableScreenSaver !== false;
     document.getElementById('cfgLockdown').checked = !!k.lockdownEnabled;
@@ -572,6 +665,7 @@ async function submitConfigUpdate() {
         kioskDisplayName: document.getElementById('cfgDisplayName').value.trim(),
         hotelName: document.getElementById('cfgHotelName').value.trim(),
         homePageUrl: document.getElementById('cfgHomePageUrl').value.trim(),
+        syncIntervalMinutes: Math.max(1, Math.min(1440, parseInt(document.getElementById('cfgSyncInterval').value, 10) || 30)),
         idleTimeoutSeconds: parseInt(document.getElementById('cfgIdleTimeout').value, 10) || 240,
         enableScreenSaver: document.getElementById('cfgEnableScreensaver').checked,
         lockdownModeEnabled: document.getElementById('cfgLockdown').checked
@@ -628,6 +722,9 @@ async function fetchSettings() {
         document.getElementById('txtApiKeyReadonly').value = data.kioskApiKey || '';
         document.getElementById('setAdminUser').value = data.adminUsername || 'admin';
         document.getElementById('setApiKey').value = data.kioskApiKey || '';
+        if (data.defaultSyncIntervalMinutes) {
+            document.getElementById('txtGlobalIntervalMins').value = data.defaultSyncIntervalMinutes;
+        }
     } catch { }
 }
 

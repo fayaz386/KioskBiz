@@ -25,6 +25,7 @@ namespace KioskBiz.Services
         public bool lockdownEnabled { get; set; }
         public bool screenSaverActive { get; set; }
         public bool allowRemoteLiveView { get; set; } = true;
+        public int syncIntervalMinutes { get; set; } = 30;
         public string activeTab { get; set; } = "Web Browser";
         public string currentUrl { get; set; } = string.Empty;
         public string homePageUrl { get; set; } = string.Empty;
@@ -32,7 +33,8 @@ namespace KioskBiz.Services
         public bool enableScreenSaver { get; set; } = true;
         public int uptimeMinutes { get; set; }
         public int memoryUsageMb { get; set; }
-        public string version { get; set; } = "2.0.0";
+        public string version { get; set; } = "2.1.0";
+        public string? screenshotBase64 { get; set; }
     }
 
     public class ServerResponse
@@ -46,7 +48,7 @@ namespace KioskBiz.Services
 
     public class CentralManagementService : IDisposable
     {
-        private static readonly HttpClient HttpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(8) };
+        private static readonly HttpClient HttpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
         private readonly System.Timers.Timer _heartbeatTimer;
         private readonly System.Timers.Timer _liveViewTimer;
         private AppSettings _settings;
@@ -68,15 +70,22 @@ namespace KioskBiz.Services
         {
             _settings = settings ?? new AppSettings();
 
-            // Heartbeat every 4 seconds for responsive monitoring & remote control
-            _heartbeatTimer = new System.Timers.Timer(4000);
+            _heartbeatTimer = new System.Timers.Timer(GetEffectiveIntervalMs(_settings));
             _heartbeatTimer.Elapsed += async (s, e) => await SendHeartbeatAsync();
             _heartbeatTimer.AutoReset = true;
 
-            // Live view capture timer (1 FPS while an admin is actively viewing this kiosk)
-            _liveViewTimer = new System.Timers.Timer(1000);
+            // Optional on-demand Live View burst timer (1 frame every 3s while admin explicitly watches Live View)
+            _liveViewTimer = new System.Timers.Timer(3000);
             _liveViewTimer.Elapsed += async (s, e) => await LiveViewTickAsync();
             _liveViewTimer.AutoReset = true;
+        }
+
+        private static double GetEffectiveIntervalMs(AppSettings settings)
+        {
+            int minutes = settings?.SyncIntervalMinutes ?? 30;
+            if (minutes < 1) minutes = 1;
+            if (minutes > 1440) minutes = 1440;
+            return minutes * 60.0 * 1000.0;
         }
 
         public void Start(AppSettings settings)
@@ -84,8 +93,14 @@ namespace KioskBiz.Services
             _settings = settings ?? new AppSettings();
             if (_settings.CentralSyncEnabled && !string.IsNullOrWhiteSpace(_settings.CentralServerUrl))
             {
+                _heartbeatTimer.Interval = GetEffectiveIntervalMs(_settings);
                 _heartbeatTimer.Start();
-                Task.Run(async () => await SendHeartbeatAsync());
+                // Send 1 immediate check-in on startup or settings update (delayed briefly so UI finishes painting)
+                Task.Run(async () =>
+                {
+                    await Task.Delay(2500);
+                    await SendHeartbeatAsync();
+                });
             }
             else
             {
@@ -126,7 +141,7 @@ namespace KioskBiz.Services
             string serverUrl = NormalizeServerUrl(rawServerUrl);
             if (string.IsNullOrWhiteSpace(serverUrl))
             {
-                return (false, "Please enter a Portal Server URL first (e.g. http://localhost:5050 or https://kiosk.yourhotel.com).");
+                return (false, "Please enter a Portal Server URL first (e.g. https://wish-lumpish-gloater.ngrok-free.dev).");
             }
 
             try
@@ -191,6 +206,19 @@ namespace KioskBiz.Services
                 }
                 catch { }
 
+                // Include screen snapshot directly inside the single heartbeat request (saves 50% HTTP requests!)
+                string? screenshotBase64 = null;
+                if (_settings.AllowRemoteLiveView)
+                {
+                    byte[]? jpg = ScreenCaptureHelper.CaptureScreenJpeg(maxWidth: 1024, jpegQuality: 52);
+                    if (jpg != null && jpg.Length > 0)
+                    {
+                        screenshotBase64 = Convert.ToBase64String(jpg);
+                    }
+                }
+
+                int intervalMinutes = Math.Clamp(_settings.SyncIntervalMinutes <= 0 ? 30 : _settings.SyncIntervalMinutes, 1, 1440);
+
                 var payload = new HeartbeatPayload
                 {
                     kioskId = _settings.KioskId,
@@ -204,6 +232,7 @@ namespace KioskBiz.Services
                     lockdownEnabled = _settings.LockdownModeEnabled,
                     screenSaverActive = _isScreenSaverActive,
                     allowRemoteLiveView = _settings.AllowRemoteLiveView,
+                    syncIntervalMinutes = intervalMinutes,
                     activeTab = _activeTab,
                     currentUrl = _currentActiveUrl,
                     homePageUrl = _settings.HomePageUrl,
@@ -211,7 +240,8 @@ namespace KioskBiz.Services
                     enableScreenSaver = _settings.EnableScreenSaver,
                     uptimeMinutes = (int)(Environment.TickCount64 / 60000),
                     memoryUsageMb = memoryMb,
-                    version = "2.0.0"
+                    version = "2.1.0",
+                    screenshotBase64 = screenshotBase64
                 };
 
                 using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
@@ -258,21 +288,13 @@ namespace KioskBiz.Services
 
         private void ProcessServerResponse(ServerResponse response)
         {
-            // 1. Live View / Thumbnail Screen Capture Control
-            if (_settings.AllowRemoteLiveView)
+            // 1. Optional Live View burst (only if an admin explicitly requested live streaming while viewing)
+            if (_settings.AllowRemoteLiveView && response.liveViewRequested)
             {
-                if (response.liveViewRequested)
+                _liveViewActiveUntilUtc = DateTime.UtcNow.AddSeconds(30);
+                if (!_liveViewTimer.Enabled)
                 {
-                    _liveViewActiveUntilUtc = DateTime.UtcNow.AddSeconds(12);
-                    if (!_liveViewTimer.Enabled)
-                    {
-                        _liveViewTimer.Start();
-                        Task.Run(async () => await UploadScreenFrameAsync(maxWidth: 1280, quality: 62, mode: "live"));
-                    }
-                }
-                else if (response.thumbnailRequested && DateTime.UtcNow > _liveViewActiveUntilUtc)
-                {
-                    Task.Run(async () => await UploadScreenFrameAsync(maxWidth: 480, quality: 45, mode: "thumb"));
+                    _liveViewTimer.Start();
                 }
             }
 
@@ -298,13 +320,20 @@ namespace KioskBiz.Services
                 }
             }
 
-            // 3. Process Remote Config Push
+            // 3. Process Remote Config Push (including changing SyncIntervalMinutes remotely!)
             if (response.configUpdate.HasValue && response.configUpdate.Value.ValueKind == JsonValueKind.Object)
             {
                 try
                 {
                     var updateObj = response.configUpdate.Value;
                     bool updated = false;
+
+                    if (updateObj.TryGetProperty("syncIntervalMinutes", out var sim) && sim.TryGetInt32(out int newInterval) && newInterval >= 1 && newInterval <= 1440)
+                    {
+                        _settings.SyncIntervalMinutes = newInterval;
+                        _heartbeatTimer.Interval = GetEffectiveIntervalMs(_settings);
+                        updated = true;
+                    }
 
                     if (updateObj.TryGetProperty("kioskDisplayName", out var kn) && !string.IsNullOrWhiteSpace(kn.GetString()))
                     {
@@ -403,7 +432,7 @@ namespace KioskBiz.Services
                 return;
             }
 
-            await UploadScreenFrameAsync(maxWidth: 1280, quality: 62, mode: "live");
+            await UploadScreenFrameAsync(maxWidth: 1024, quality: 55, mode: "live");
         }
 
         private async Task UploadScreenFrameAsync(int maxWidth, int quality, string mode)
@@ -434,7 +463,6 @@ namespace KioskBiz.Services
                 }
 
                 using var res = await HttpClient.SendAsync(request);
-                // If server indicates live view is no longer needed (HTTP 204), stop live timer early
                 if (res.StatusCode == HttpStatusCode.NoContent && mode == "live")
                 {
                     _liveViewActiveUntilUtc = DateTime.MinValue;

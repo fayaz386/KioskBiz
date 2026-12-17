@@ -72,7 +72,7 @@
                     <div class="kpi-card green">
                         <div class="kpi-label">Online Now</div>
                         <div class="kpi-value" style="color:#34d399;" id="kpiOnline">0</div>
-                        <div class="kpi-sub">Active heartbeat (&lt;20s)</div>
+                        <div class="kpi-sub">Within scheduled check-in</div>
                     </div>
                     <div class="kpi-card red">
                         <div class="kpi-label">Offline</div>
@@ -96,9 +96,26 @@
                                 <option value="online">Online Only</option>
                                 <option value="offline">Offline Only</option>
                             </select>
-                            <button class="btn btn-amber btn-sm" onclick="sendGlobalCommand('reset_session')">Reset All Sessions</button>
+                            <select id="selPortalRefresh" class="filter-select" title="Dashboard auto-refresh interval">
+                                <option value="0">Auto-Refresh: Manual</option>
+                                <option value="60" selected>Auto-Refresh: 1 min</option>
+                                <option value="300">Auto-Refresh: 5 min</option>
+                                <option value="1800">Auto-Refresh: 30 min</option>
+                            </select>
+                            <button class="btn btn-primary btn-sm" onclick="fetchKiosks(true)">↻ Refresh</button>
+                            <button class="btn btn-amber btn-sm" onclick="sendGlobalCommand('reset_session')">Reset All</button>
                             <button class="btn btn-outline btn-sm" onclick="sendGlobalCommand('show_screensaver')">Screensaver All</button>
-                            <button class="btn btn-red btn-sm" onclick="sendGlobalCommand('restart_app')">Restart All Apps</button>
+                            <button class="btn btn-red btn-sm" onclick="sendGlobalCommand('restart_app')">Restart All</button>
+                        </div>
+                    </div>
+                    <div style="padding:10px 20px; background:#0f172a; border-bottom:1px solid #293548; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; font-size:12px;">
+                        <span style="color:#94a3b8;">
+                            <strong style="color:#e2e8f0;">Quota-Saver Interval Sync:</strong> Kiosks check in &amp; send screen snapshots on their configured schedule (default <strong>30 mins</strong>).
+                        </span>
+                        <div class="toolbar-group">
+                            <label for="txtGlobalIntervalMins" style="color:#cbd5e1; font-weight:600;">Set All Kiosks Interval (mins):</label>
+                            <input type="number" id="txtGlobalIntervalMins" min="1" max="1440" value="30" style="width:78px; padding:5px 8px; font-size:12px;">
+                            <button class="btn btn-green btn-sm" onclick="pushGlobalInterval()">Apply to All Kiosks</button>
                         </div>
                     </div>
                     <div class="table-wrap">
@@ -129,8 +146,8 @@
                 <div class="card" style="margin-bottom:18px;">
                     <div class="card-header">
                         <div>
-                            <h2>Multi-Kiosk Live Wall</h2>
-                            <div style="font-size:12px; color:#94a3b8; margin-top:2px;">Streams live screen updates (~1 FPS) from all online kiosks while this tab is open. Click any screen to expand.</div>
+                            <h2>Multi-Kiosk Screen Wall</h2>
+                            <div style="font-size:12px; color:#94a3b8; margin-top:2px;">Shows each kiosk's latest scheduled screen snapshot (saves ngrok free quota). Toggle Fast Live Burst only when actively watching live.</div>
                         </div>
                         <div class="toolbar-group">
                             <select id="selWallCols" class="filter-select">
@@ -138,7 +155,8 @@
                                 <option value="3">3 Columns</option>
                                 <option value="4">4 Columns</option>
                             </select>
-                            <button class="btn btn-outline btn-sm" id="btnToggleWallPause">Pause Wall</button>
+                            <button class="btn btn-primary btn-sm" onclick="refreshAllWallSnapshots()">↻ Refresh Wall</button>
+                            <button class="btn btn-outline btn-sm" id="btnToggleWallLiveBurst">Enable Fast Live Burst (3s)</button>
                         </div>
                     </div>
                 </div>
@@ -245,7 +263,8 @@
                     <span id="liveModalTitle">Kiosk Screen</span>
                 </h3>
                 <div class="toolbar-group">
-                    <button class="btn btn-outline btn-sm" id="btnLivePause" onclick="toggleLivePause()">Pause</button>
+                    <button class="btn btn-primary btn-sm" onclick="refreshLiveModalOnce()">↻ Refresh Snapshot</button>
+                    <button class="btn btn-outline btn-sm" id="btnLivePause" onclick="toggleLiveBurst()">Start Live Burst (3s)</button>
                     <button class="btn btn-outline btn-sm" onclick="downloadLiveSnapshot()">Save Snapshot</button>
                     <button class="btn btn-outline btn-sm" onclick="toggleLiveFullscreen()">Fullscreen</button>
                     <button class="btn btn-red btn-sm" onclick="closeLiveModal()">Close</button>
@@ -269,6 +288,7 @@
                     <div class="info-section">
                         <h4>Kiosk Telemetry</h4>
                         <div class="info-row"><span>Status</span><span id="lvStatus">—</span></div>
+                        <div class="info-row"><span>Check-In Interval</span><span id="lvInterval">—</span></div>
                         <div class="info-row"><span>Machine</span><span id="lvMachine">—</span></div>
                         <div class="info-row"><span>Hotel</span><span id="lvHotel">—</span></div>
                         <div class="info-row"><span>Windows User</span><span id="lvUser">—</span></div>
@@ -321,6 +341,10 @@
                 <div class="form-group">
                     <label for="cfgHomePageUrl">Browser Home Page URL</label>
                     <input type="url" id="cfgHomePageUrl" placeholder="https://www.google.ca">
+                </div>
+                <div class="form-group">
+                    <label for="cfgSyncInterval">Portal Check-In &amp; Screen Update Interval (Minutes)</label>
+                    <input type="number" id="cfgSyncInterval" min="1" max="1440" value="30">
                 </div>
                 <div class="form-group">
                     <label for="cfgIdleTimeout">Screensaver Idle Timeout (Seconds)</label>
