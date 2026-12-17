@@ -155,8 +155,8 @@
                                 <option value="3">3 Columns</option>
                                 <option value="4">4 Columns</option>
                             </select>
-                            <button class="btn btn-primary btn-sm" onclick="refreshAllWallSnapshots()">↻ Refresh Wall</button>
-                            <button class="btn btn-outline btn-sm" id="btnToggleWallLiveBurst">Enable Fast Live Burst (3s)</button>
+                            <button class="btn btn-primary btn-sm" onclick="fetchAllWallLiveNow()">↻ Fetch All Live Now</button>
+                            <button class="btn btn-outline btn-sm" id="btnToggleWallLiveBurst">Enable Continuous Live (3s)</button>
                         </div>
                     </div>
                 </div>
@@ -263,8 +263,8 @@
                     <span id="liveModalTitle">Kiosk Screen</span>
                 </h3>
                 <div class="toolbar-group">
-                    <button class="btn btn-primary btn-sm" onclick="refreshLiveModalOnce()">↻ Refresh Snapshot</button>
-                    <button class="btn btn-outline btn-sm" id="btnLivePause" onclick="toggleLiveBurst()">Start Live Burst (3s)</button>
+                    <button class="btn btn-green btn-sm" onclick="fetchLiveModalNow()">↻ Fetch Live Now</button>
+                    <button class="btn btn-outline btn-sm" id="btnLivePause" onclick="toggleLiveBurst()">Continuous Live (3s)</button>
                     <button class="btn btn-outline btn-sm" onclick="downloadLiveSnapshot()">Save Snapshot</button>
                     <button class="btn btn-outline btn-sm" onclick="toggleLiveFullscreen()">Fullscreen</button>
                     <button class="btn btn-red btn-sm" onclick="closeLiveModal()">Close</button>

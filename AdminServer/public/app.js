@@ -413,6 +413,23 @@ function refreshAllWallSnapshots(showNotice = true) {
     if (showNotice) showToast('Wall snapshots refreshed.');
 }
 
+async function fetchAllWallLiveNow() {
+    try {
+        showToast('Requesting instant live capture from all online kiosks...');
+        const res = await apiFetch('/api/admin/kiosks/ALL/capture-now', { method: 'POST' });
+        const data = await res.json();
+        setTimeout(() => {
+            for (const k of kiosksData) {
+                if (!k.isOnline) continue;
+                refreshWallCardImage(k.kioskId, false);
+            }
+            showToast(data.pushedCount > 0 ? `Live screens updated for ${data.pushedCount} kiosk(s)!` : 'Refreshed latest snapshots.');
+        }, 1600);
+    } catch (err) {
+        showToast('Live fetch failed: ' + err.message);
+    }
+}
+
 async function pingAndRefreshWall() {
     if (!wallLiveBurstActive || activeTab !== 'livewall') return;
     try {
@@ -456,16 +473,18 @@ function openLiveModal(kioskId) {
     liveModalKioskId = kioskId;
     liveModalBurstActive = false;
     const btn = document.getElementById('btnLivePause');
-    btn.textContent = 'Start Live Burst (3s)';
+    btn.textContent = 'Continuous Live (3s)';
     btn.className = 'btn btn-outline btn-sm';
-    document.getElementById('liveModalBadge').innerHTML = 'SNAPSHOT VIEW';
+    document.getElementById('liveModalBadge').innerHTML = '<span class="pulse-dot"></span> FETCHING LIVE...';
     document.getElementById('liveModalImg').classList.add('hidden');
     document.getElementById('liveModalPlaceholder').classList.remove('hidden');
-    document.getElementById('liveFrameMeta').textContent = 'Loading latest snapshot...';
+    document.getElementById('liveFrameMeta').textContent = 'Fetching live screen right now...';
     document.getElementById('liveModal').classList.remove('hidden');
 
     updateLiveModalTelemetry();
+    // Show cached snapshot immediately if available, AND trigger an instant fresh live capture right now!
     pollLiveModalFrame(false);
+    fetchLiveModalNow();
 }
 
 function closeLiveModal() {
@@ -480,26 +499,64 @@ function closeLiveModal() {
     }
 }
 
-function refreshLiveModalOnce() {
-    pollLiveModalFrame(false);
-    fetchKiosks(false);
+async function fetchLiveModalNow() {
+    const targetId = liveModalKioskId;
+    if (!targetId) return;
+
+    document.getElementById('liveModalBadge').innerHTML = '<span class="pulse-dot"></span> FETCHING LIVE...';
+    document.getElementById('liveFrameMeta').textContent = 'Requesting fresh live screenshot from kiosk...';
+
+    try {
+        const res = await apiFetch(`/api/admin/kiosks/${encodeURIComponent(targetId)}/capture-now`, { method: 'POST' });
+        const data = await res.json();
+        const requestedAt = data.requestedAt || Date.now();
+
+        if (!data.instant) {
+            document.getElementById('liveModalBadge').innerHTML = 'SNAPSHOT VIEW';
+            await pollLiveModalFrame(false);
+            return;
+        }
+
+        // Wait briefly for the kiosk's brand-new JPEG upload (typically arrives in ~0.5 - 1.5s)
+        for (let attempt = 0; attempt < 8; attempt++) {
+            if (liveModalKioskId !== targetId) return;
+            await new Promise(r => setTimeout(r, 600));
+            const updatedAt = await pollLiveModalFrame(false);
+            if (updatedAt && updatedAt >= requestedAt - 1000) {
+                document.getElementById('liveModalBadge').innerHTML = '<span class="pulse-dot"></span> LIVE SNAPSHOT';
+                // Also refresh dashboard thumbnail silently
+                fetchKiosks(false);
+                return;
+            }
+        }
+        document.getElementById('liveModalBadge').innerHTML = 'SNAPSHOT VIEW';
+    } catch (err) {
+        document.getElementById('liveModalBadge').innerHTML = 'SNAPSHOT VIEW';
+        document.getElementById('liveFrameMeta').textContent = 'Could not trigger instant capture: ' + err.message;
+    }
 }
 
 function toggleLiveBurst() {
     liveModalBurstActive = !liveModalBurstActive;
     const btn = document.getElementById('btnLivePause');
     if (liveModalBurstActive) {
-        btn.textContent = 'Stop Live Burst';
+        btn.textContent = 'Stop Continuous Live';
         btn.className = 'btn btn-red btn-sm';
-        document.getElementById('liveModalBadge').innerHTML = '<span class="pulse-dot"></span> LIVE BURST (3s)';
-        pollLiveModalFrame(true);
+        document.getElementById('liveModalBadge').innerHTML = '<span class="pulse-dot"></span> LIVE STREAM (3s)';
+        const triggerAndFetch = async () => {
+            if (!liveModalKioskId || !liveModalBurstActive) return;
+            try {
+                await apiFetch(`/api/admin/kiosks/${encodeURIComponent(liveModalKioskId)}/capture-now`, { method: 'POST' });
+            } catch { }
+            setTimeout(() => { if (liveModalKioskId && liveModalBurstActive) pollLiveModalFrame(true); }, 900);
+        };
+        triggerAndFetch();
         clearInterval(liveModalTimer);
-        liveModalTimer = setInterval(() => pollLiveModalFrame(true), 3000);
-        showToast('Live Burst requested (starts on kiosk next check-in, streams every 3s while active).');
+        liveModalTimer = setInterval(triggerAndFetch, 3000);
     } else {
-        btn.textContent = 'Start Live Burst (3s)';
+        btn.textContent = 'Continuous Live (3s)';
         btn.className = 'btn btn-outline btn-sm';
-        document.getElementById('liveModalBadge').innerHTML = 'SNAPSHOT VIEW';
+        document.getElementById('liveModalBadge').innerHTML = 'LIVE SNAPSHOT';
         clearInterval(liveModalTimer);
         liveModalTimer = null;
     }
@@ -545,7 +602,7 @@ function updateLiveModalTelemetry() {
 }
 
 async function pollLiveModalFrame(liveMode = false) {
-    if (!liveModalKioskId || liveModalInFlight) return;
+    if (!liveModalKioskId || liveModalInFlight) return 0;
     liveModalInFlight = true;
     try {
         const res = await apiFetch(`/api/admin/kiosks/${encodeURIComponent(liveModalKioskId)}/screen?${liveMode ? 'live=1&' : ''}t=${Date.now()}`);
@@ -562,7 +619,8 @@ async function pollLiveModalFrame(liveMode = false) {
 
             const ageTxt = updatedAt ? formatTimeAgo(new Date(updatedAt).toISOString()) : 'Just now';
             const kb = Math.round(blob.size / 1024);
-            document.getElementById('liveFrameMeta').textContent = `Snapshot captured ${ageTxt} · ${kb} KB JPEG${liveMode ? ' · Live Burst ON' : ' · Scheduled Interval Mode'}`;
+            document.getElementById('liveFrameMeta').textContent = `Captured ${ageTxt} · ${kb} KB JPEG${liveMode ? ' · Continuous Live (3s)' : ''}`;
+            return updatedAt;
         } else {
             const k = kiosksData.find(x => x.kioskId === liveModalKioskId);
             if (k && !k.isOnline) {
@@ -570,10 +628,11 @@ async function pollLiveModalFrame(liveMode = false) {
             } else if (k && !k.allowRemoteLiveView) {
                 document.getElementById('liveFrameMeta').textContent = 'Screen snapshots are disabled on this kiosk in Admin Settings.';
             } else {
-                document.getElementById('liveFrameMeta').textContent = 'No snapshot received yet. It will appear on the kiosk\'s next check-in.';
+                document.getElementById('liveFrameMeta').textContent = 'Waiting for live screenshot from kiosk...';
             }
+            return 0;
         }
-    } catch { }
+    } catch { return 0; }
     finally {
         liveModalInFlight = false;
     }

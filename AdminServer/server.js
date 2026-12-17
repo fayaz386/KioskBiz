@@ -93,8 +93,39 @@ let portalConfig = loadPortalConfig();
 
 const kiosks = new Map(); // kioskId -> persisted metadata + runtime queues
 const screenFrames = new Map(); // kioskId -> { buffer: Buffer, updatedAt: number, mode: string }
+const kioskSseClients = new Map(); // kioskId -> ServerResponse (persistent SSE stream for instant Live View & commands)
 const sessions = new Map(); // token -> { username, expiresAt }
 let events = [];
+
+function pushSseToKiosk(kioskId, eventName, payloadObj) {
+    const client = kioskSseClients.get(kioskId);
+    if (!client || client.writableEnded || client.destroyed) {
+        if (client) kioskSseClients.delete(kioskId);
+        return false;
+    }
+    try {
+        client.write(`event: ${eventName}\ndata: ${JSON.stringify(payloadObj || {})}\n\n`);
+        return true;
+    } catch {
+        kioskSseClients.delete(kioskId);
+        return false;
+    }
+}
+
+// Send lightweight SSE keepalive comments every 25s (does NOT count as new HTTP requests)
+setInterval(() => {
+    for (const [kioskId, client] of kioskSseClients.entries()) {
+        if (client.writableEnded || client.destroyed) {
+            kioskSseClients.delete(kioskId);
+            continue;
+        }
+        try {
+            client.write(': keepalive\n\n');
+        } catch {
+            kioskSseClients.delete(kioskId);
+        }
+    }
+}, 25000);
 
 function loadPersistedData() {
     try {
@@ -348,7 +379,57 @@ const server = http.createServer(async (req, res) => {
         if (!isKioskAuthorized(req)) {
             return sendJson(res, 401, { success: false, error: 'Invalid Portal Connection Key' });
         }
-        return sendJson(res, 200, { success: true, status: 'online', serverTime: new Date().toISOString(), version: '2.0.0' });
+        return sendJson(res, 200, { success: true, status: 'online', serverTime: new Date().toISOString(), version: '2.2.0' });
+    }
+
+    // Persistent SSE Push Channel (1 single HTTP connection per kiosk for instant Live View & commands!)
+    if (req.method === 'GET' && pathname === '/api/kiosk/events') {
+        if (!isKioskAuthorized(req)) {
+            return sendJson(res, 401, { success: false, error: 'Unauthorized kiosk key' });
+        }
+        const kioskId = String(query.get('kioskId') || '').trim();
+        if (!kioskId) {
+            return sendJson(res, 400, { success: false, error: 'kioskId is required' });
+        }
+
+        // Replace any stale SSE connection for this kiosk
+        const prev = kioskSseClients.get(kioskId);
+        if (prev && !prev.writableEnded) {
+            try { prev.end(); } catch { }
+        }
+
+        res.writeHead(200, {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache, no-transform',
+            'Connection': 'keep-alive',
+            'X-Accel-Buffering': 'no'
+        });
+        res.write(`event: connected\ndata: ${JSON.stringify({ kioskId, serverTime: new Date().toISOString() })}\n\n`);
+        kioskSseClients.set(kioskId, res);
+
+        // Flush any already-queued command/config immediately upon connect
+        const existing = kiosks.get(kioskId);
+        if (existing) {
+            existing.lastSeenMs = Date.now();
+            existing.wasOnline = true;
+            if (existing.queuedCommand) {
+                if (pushSseToKiosk(kioskId, 'command', existing.queuedCommand)) {
+                    existing.queuedCommand = null;
+                }
+            }
+            if (existing.queuedConfig) {
+                if (pushSseToKiosk(kioskId, 'config', existing.queuedConfig)) {
+                    existing.queuedConfig = null;
+                }
+            }
+        }
+
+        req.on('close', () => {
+            if (kioskSseClients.get(kioskId) === res) {
+                kioskSseClients.delete(kioskId);
+            }
+        });
+        return;
     }
 
     if (pathname === '/api/kiosk/heartbeat') {
@@ -569,7 +650,8 @@ const server = http.createServer(async (req, res) => {
             const now = Date.now();
             const list = [];
             for (const [id, data] of kiosks.entries()) {
-                const isOnline = (now - data.lastSeenMs) < getOnlineThresholdMs(data.info);
+                const sseConnected = kioskSseClients.has(id) && !kioskSseClients.get(id).writableEnded;
+                const isOnline = sseConnected || (now - data.lastSeenMs) < getOnlineThresholdMs(data.info);
                 const frame = screenFrames.get(id);
                 const intervalMins = data.info.syncIntervalMinutes || portalConfig.defaultSyncIntervalMinutes || 30;
                 list.push({
@@ -577,6 +659,7 @@ const server = http.createServer(async (req, res) => {
                     syncIntervalMinutes: intervalMins,
                     displayName: data.info.customLabel || data.info.kioskName || data.info.machineName,
                     isOnline,
+                    instantLiveReady: sseConnected,
                     hasScreenFrame: !!frame,
                     lastFrameAt: frame ? new Date(frame.updatedAt).toISOString() : null,
                     lastFrameAgeSec: frame ? Math.max(0, Math.round((now - frame.updatedAt) / 1000)) : null,
@@ -621,6 +704,27 @@ const server = http.createServer(async (req, res) => {
             return;
         }
 
+        // POST /api/admin/kiosks/:id/capture-now (instantly triggers a live screen capture on demand via SSE!)
+        const captureNowMatch = pathname.match(/^\/api\/admin\/kiosks\/([^/]+)\/capture-now$/);
+        if (req.method === 'POST' && captureNowMatch) {
+            const targetId = decodeURIComponent(captureNowMatch[1]);
+            const now = Date.now();
+            if (targetId === 'ALL') {
+                let pushedCount = 0;
+                for (const [id, k] of kiosks.entries()) {
+                    if (pushSseToKiosk(id, 'capture_now', { requestedAt: now, mode: 'live' })) {
+                        pushedCount++;
+                    }
+                }
+                return sendJson(res, 200, { success: true, instant: pushedCount > 0, pushedCount, requestedAt: now });
+            } else {
+                const k = kiosks.get(targetId);
+                if (!k) return sendJson(res, 404, { success: false, error: 'Kiosk not found' });
+                const pushed = pushSseToKiosk(targetId, 'capture_now', { requestedAt: now, mode: 'live' });
+                return sendJson(res, 200, { success: true, instant: pushed, requestedAt: now });
+            }
+        }
+
         // POST /api/admin/live-ping (keeps Live View or Live Wall streaming)
         if (req.method === 'POST' && pathname === '/api/admin/live-ping') {
             try {
@@ -628,8 +732,12 @@ const server = http.createServer(async (req, res) => {
                 const now = Date.now();
                 if (kioskId === 'ALL') {
                     liveWallUntil = now + 15000;
+                    for (const [id] of kiosks.entries()) {
+                        pushSseToKiosk(id, 'capture_now', { requestedAt: now, mode: 'live' });
+                    }
                 } else if (kioskId && kiosks.has(kioskId)) {
                     kiosks.get(kioskId).liveViewUntil = now + 15000;
+                    pushSseToKiosk(kioskId, 'capture_now', { requestedAt: now, mode: 'live' });
                 }
                 return sendJson(res, 200, { success: true });
             } catch (err) {
@@ -679,20 +787,35 @@ const server = http.createServer(async (req, res) => {
                 }
 
                 const cmdObj = value ? { action, value } : { action };
+                let deliveredInstantly = 0;
                 if (kioskId === 'ALL') {
-                    for (const [, data] of kiosks.entries()) {
-                        data.queuedCommand = cmdObj;
+                    for (const [id, data] of kiosks.entries()) {
+                        if (pushSseToKiosk(id, 'command', cmdObj)) {
+                            deliveredInstantly++;
+                        } else {
+                            data.queuedCommand = cmdObj;
+                        }
                     }
-                    logEvent('command', 'ALL KIOSKS', `Queued command '${action}' for all kiosks.`);
+                    logEvent('command', 'ALL KIOSKS', `Sent command '${action}' to all kiosks (${deliveredInstantly} instant).`);
                 } else {
                     const kiosk = kiosks.get(kioskId);
                     if (!kiosk) return sendJson(res, 404, { success: false, error: 'Kiosk not found' });
-                    kiosk.queuedCommand = cmdObj;
+                    if (pushSseToKiosk(kioskId, 'command', cmdObj)) {
+                        deliveredInstantly = 1;
+                    } else {
+                        kiosk.queuedCommand = cmdObj;
+                    }
                     const label = kiosk.info.customLabel || kiosk.info.kioskName || kiosk.info.machineName;
-                    logEvent('command', label, `Queued command '${action}'${value ? ` (${value})` : ''}.`);
+                    logEvent('command', label, `${deliveredInstantly ? 'Delivered' : 'Queued'} command '${action}'${value ? ` (${value})` : ''}.`);
                 }
 
-                return sendJson(res, 200, { success: true, message: `Command '${action}' queued. It will execute within a few seconds.` });
+                return sendJson(res, 200, {
+                    success: true,
+                    instant: deliveredInstantly > 0,
+                    message: deliveredInstantly > 0
+                        ? `Command '${action}' delivered live right now!`
+                        : `Command '${action}' queued for next check-in.`
+                });
             } catch (err) {
                 return sendJson(res, 400, { success: false, error: err.message });
             }
@@ -706,24 +829,39 @@ const server = http.createServer(async (req, res) => {
                     return sendJson(res, 400, { success: false, error: 'kioskId and configUpdate are required' });
                 }
 
+                let deliveredInstantly = 0;
                 if (kioskId === 'ALL') {
-                    for (const [, data] of kiosks.entries()) {
-                        data.queuedConfig = { ...(data.queuedConfig || {}), ...configUpdate };
+                    for (const [id, data] of kiosks.entries()) {
+                        if (pushSseToKiosk(id, 'config', configUpdate)) {
+                            deliveredInstantly++;
+                        } else {
+                            data.queuedConfig = { ...(data.queuedConfig || {}), ...configUpdate };
+                        }
                     }
-                    logEvent('config', 'ALL KIOSKS', 'Pushed remote configuration update to all kiosks.');
+                    logEvent('config', 'ALL KIOSKS', `Pushed remote configuration update to all kiosks (${deliveredInstantly} instant).`);
                 } else {
                     const kiosk = kiosks.get(kioskId);
                     if (!kiosk) return sendJson(res, 404, { success: false, error: 'Kiosk not found' });
-                    kiosk.queuedConfig = { ...(kiosk.queuedConfig || {}), ...configUpdate };
+                    if (pushSseToKiosk(kioskId, 'config', configUpdate)) {
+                        deliveredInstantly = 1;
+                    } else {
+                        kiosk.queuedConfig = { ...(kiosk.queuedConfig || {}), ...configUpdate };
+                    }
                     if (configUpdate.kioskDisplayName) {
                         kiosk.info.customLabel = configUpdate.kioskDisplayName;
                         scheduleSaveKiosks();
                     }
                     const label = kiosk.info.customLabel || kiosk.info.kioskName || kiosk.info.machineName;
-                    logEvent('config', label, 'Pushed remote configuration update.');
+                    logEvent('config', label, `${deliveredInstantly ? 'Applied' : 'Queued'} remote configuration update.`);
                 }
 
-                return sendJson(res, 200, { success: true, message: 'Configuration update queued for delivery.' });
+                return sendJson(res, 200, {
+                    success: true,
+                    instant: deliveredInstantly > 0,
+                    message: deliveredInstantly > 0
+                        ? 'Configuration pushed live right now!'
+                        : 'Configuration queued for next check-in.'
+                });
             } catch (err) {
                 return sendJson(res, 400, { success: false, error: err.message });
             }

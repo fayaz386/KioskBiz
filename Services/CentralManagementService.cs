@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
@@ -33,7 +34,7 @@ namespace KioskBiz.Services
         public bool enableScreenSaver { get; set; } = true;
         public int uptimeMinutes { get; set; }
         public int memoryUsageMb { get; set; }
-        public string version { get; set; } = "2.1.0";
+        public string version { get; set; } = "2.2.0";
         public string? screenshotBase64 { get; set; }
     }
 
@@ -49,6 +50,8 @@ namespace KioskBiz.Services
     public class CentralManagementService : IDisposable
     {
         private static readonly HttpClient HttpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+        private static readonly HttpClient SseHttpClient = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+
         private readonly System.Timers.Timer _heartbeatTimer;
         private readonly System.Timers.Timer _liveViewTimer;
         private AppSettings _settings;
@@ -58,6 +61,7 @@ namespace KioskBiz.Services
         private DateTime _liveViewActiveUntilUtc = DateTime.MinValue;
         private int _heartbeatInFlight = 0;
         private int _screenUploadInFlight = 0;
+        private CancellationTokenSource? _sseCts;
 
         public string LastConnectionStatus { get; private set; } = "Not connected yet";
         public DateTime? LastSuccessfulSyncUtc { get; private set; }
@@ -74,7 +78,6 @@ namespace KioskBiz.Services
             _heartbeatTimer.Elapsed += async (s, e) => await SendHeartbeatAsync();
             _heartbeatTimer.AutoReset = true;
 
-            // Optional on-demand Live View burst timer (1 frame every 3s while admin explicitly watches Live View)
             _liveViewTimer = new System.Timers.Timer(3000);
             _liveViewTimer.Elapsed += async (s, e) => await LiveViewTickAsync();
             _liveViewTimer.AutoReset = true;
@@ -91,22 +94,180 @@ namespace KioskBiz.Services
         public void Start(AppSettings settings)
         {
             _settings = settings ?? new AppSettings();
+            StopSseListener();
+
             if (_settings.CentralSyncEnabled && !string.IsNullOrWhiteSpace(_settings.CentralServerUrl))
             {
                 _heartbeatTimer.Interval = GetEffectiveIntervalMs(_settings);
                 _heartbeatTimer.Start();
-                // Send 1 immediate check-in on startup or settings update (delayed briefly so UI finishes painting)
+
+                // 1. Send initial check-in + snapshot shortly after launch
                 Task.Run(async () =>
                 {
                     await Task.Delay(2500);
                     await SendHeartbeatAsync();
                 });
+
+                // 2. Open lightweight persistent SSE stream (1 single HTTP connection for instant Live View & commands)
+                StartSseListener();
             }
             else
             {
                 _heartbeatTimer.Stop();
                 _liveViewTimer.Stop();
                 LastConnectionStatus = "Sync disabled";
+            }
+        }
+
+        private void StartSseListener()
+        {
+            StopSseListener();
+            _sseCts = new CancellationTokenSource();
+            var token = _sseCts.Token;
+            Task.Run(() => RunSseLoopAsync(token), token);
+        }
+
+        private void StopSseListener()
+        {
+            try
+            {
+                _sseCts?.Cancel();
+                _sseCts?.Dispose();
+            }
+            catch { }
+            _sseCts = null;
+        }
+
+        private async Task RunSseLoopAsync(CancellationToken token)
+        {
+            int backoffSeconds = 5;
+
+            while (!token.IsCancellationRequested)
+            {
+                if (!_settings.CentralSyncEnabled || string.IsNullOrWhiteSpace(_settings.CentralServerUrl))
+                {
+                    await Task.Delay(5000, token).ConfigureAwait(false);
+                    continue;
+                }
+
+                try
+                {
+                    string serverUrl = NormalizeServerUrl(_settings.CentralServerUrl);
+                    string endpoint = $"{serverUrl}/api/kiosk/events?kioskId={Uri.EscapeDataString(_settings.KioskId)}";
+
+                    using var req = new HttpRequestMessage(HttpMethod.Get, endpoint);
+                    req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
+                    req.Headers.Add("ngrok-skip-browser-warning", "true");
+                    if (!string.IsNullOrWhiteSpace(_settings.CentralApiKey))
+                    {
+                        req.Headers.Add("X-Kiosk-Key", _settings.CentralApiKey.Trim());
+                    }
+
+                    using var response = await SseHttpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+                    if (!response.IsSuccessStatusCode)
+                    {
+                        if (response.StatusCode == HttpStatusCode.Unauthorized)
+                        {
+                            LastConnectionStatus = "Invalid Connection Key";
+                            backoffSeconds = 60;
+                        }
+                        await Task.Delay(TimeSpan.FromSeconds(backoffSeconds), token).ConfigureAwait(false);
+                        backoffSeconds = Math.Min(60, backoffSeconds * 2);
+                        continue;
+                    }
+
+                    // Connected cleanly — reset backoff
+                    backoffSeconds = 5;
+                    LastConnectionStatus = "Connected (Instant Live Ready)";
+
+                    using var stream = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
+                    using var reader = new StreamReader(stream);
+
+                    string currentEvent = string.Empty;
+                    string currentData = string.Empty;
+
+                    while (!token.IsCancellationRequested)
+                    {
+                        string? line = await reader.ReadLineAsync(token).ConfigureAwait(false);
+                        if (line == null) break; // Stream closed by server/proxy; reconnect politely
+
+                        if (line.Length == 0)
+                        {
+                            if (!string.IsNullOrEmpty(currentEvent))
+                            {
+                                HandleSseEvent(currentEvent, currentData);
+                            }
+                            currentEvent = string.Empty;
+                            currentData = string.Empty;
+                            continue;
+                        }
+
+                        if (line.StartsWith(":")) continue; // SSE keepalive comment
+
+                        if (line.StartsWith("event:", StringComparison.OrdinalIgnoreCase))
+                        {
+                            currentEvent = line.Substring(6).Trim();
+                        }
+                        else if (line.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string chunk = line.Substring(5).Trim();
+                            currentData = string.IsNullOrEmpty(currentData) ? chunk : currentData + "\n" + chunk;
+                        }
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    Debug.WriteLine($"[CentralManagementService] SSE reconnect pending: {ex.Message}");
+                }
+
+                if (!token.IsCancellationRequested)
+                {
+                    try
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(backoffSeconds), token).ConfigureAwait(false);
+                        backoffSeconds = Math.Min(60, backoffSeconds * 2);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+
+        private void HandleSseEvent(string eventName, string jsonData)
+        {
+            try
+            {
+                if (eventName.Equals("capture_now", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (_settings.AllowRemoteLiveView)
+                    {
+                        Task.Run(async () => await UploadScreenFrameAsync(maxWidth: 1280, quality: 60, mode: "live"));
+                    }
+                    return;
+                }
+
+                if (eventName.Equals("command", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(jsonData))
+                {
+                    using var doc = JsonDocument.Parse(jsonData);
+                    ProcessCommandElement(doc.RootElement);
+                    return;
+                }
+
+                if (eventName.Equals("config", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(jsonData))
+                {
+                    using var doc = JsonDocument.Parse(jsonData);
+                    ApplyRemoteConfigElement(doc.RootElement);
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"[CentralManagementService] Error handling SSE event '{eventName}': {ex.Message}");
             }
         }
 
@@ -206,7 +367,6 @@ namespace KioskBiz.Services
                 }
                 catch { }
 
-                // Include screen snapshot directly inside the single heartbeat request (saves 50% HTTP requests!)
                 string? screenshotBase64 = null;
                 if (_settings.AllowRemoteLiveView)
                 {
@@ -240,7 +400,7 @@ namespace KioskBiz.Services
                     enableScreenSaver = _settings.EnableScreenSaver,
                     uptimeMinutes = (int)(Environment.TickCount64 / 60000),
                     memoryUsageMb = memoryMb,
-                    version = "2.1.0",
+                    version = "2.2.0",
                     screenshotBase64 = screenshotBase64
                 };
 
@@ -288,7 +448,6 @@ namespace KioskBiz.Services
 
         private void ProcessServerResponse(ServerResponse response)
         {
-            // 1. Optional Live View burst (only if an admin explicitly requested live streaming while viewing)
             if (_settings.AllowRemoteLiveView && response.liveViewRequested)
             {
                 _liveViewActiveUntilUtc = DateTime.UtcNow.AddSeconds(30);
@@ -298,129 +457,136 @@ namespace KioskBiz.Services
                 }
             }
 
-            // 2. Process Remote Command
             if (response.command.HasValue && response.command.Value.ValueKind == JsonValueKind.Object)
             {
-                if (response.command.Value.TryGetProperty("action", out var actionProp))
+                ProcessCommandElement(response.command.Value);
+            }
+
+            if (response.configUpdate.HasValue && response.configUpdate.Value.ValueKind == JsonValueKind.Object)
+            {
+                ApplyRemoteConfigElement(response.configUpdate.Value);
+            }
+        }
+
+        private void ProcessCommandElement(JsonElement cmdEl)
+        {
+            if (cmdEl.TryGetProperty("action", out var actionProp))
+            {
+                string action = actionProp.GetString() ?? string.Empty;
+                if (!string.IsNullOrWhiteSpace(action))
                 {
-                    string action = actionProp.GetString() ?? string.Empty;
-                    if (!string.IsNullOrWhiteSpace(action))
+                    if (action.Equals("navigate", StringComparison.OrdinalIgnoreCase) &&
+                        cmdEl.TryGetProperty("value", out var urlProp) &&
+                        !string.IsNullOrWhiteSpace(urlProp.GetString()))
                     {
-                        if (action.Equals("navigate", StringComparison.OrdinalIgnoreCase) &&
-                            response.command.Value.TryGetProperty("value", out var urlProp) &&
-                            !string.IsNullOrWhiteSpace(urlProp.GetString()))
-                        {
-                            RemoteNavigateRequested?.Invoke(this, urlProp.GetString()!);
-                        }
-                        else
-                        {
-                            RemoteCommandReceived?.Invoke(this, action);
-                        }
+                        RemoteNavigateRequested?.Invoke(this, urlProp.GetString()!);
+                    }
+                    else
+                    {
+                        RemoteCommandReceived?.Invoke(this, action);
                     }
                 }
             }
+        }
 
-            // 3. Process Remote Config Push (including changing SyncIntervalMinutes remotely!)
-            if (response.configUpdate.HasValue && response.configUpdate.Value.ValueKind == JsonValueKind.Object)
+        private void ApplyRemoteConfigElement(JsonElement updateObj)
+        {
+            try
             {
-                try
+                bool updated = false;
+
+                if (updateObj.TryGetProperty("syncIntervalMinutes", out var sim) && sim.TryGetInt32(out int newInterval) && newInterval >= 1 && newInterval <= 1440)
                 {
-                    var updateObj = response.configUpdate.Value;
-                    bool updated = false;
+                    _settings.SyncIntervalMinutes = newInterval;
+                    _heartbeatTimer.Interval = GetEffectiveIntervalMs(_settings);
+                    updated = true;
+                }
 
-                    if (updateObj.TryGetProperty("syncIntervalMinutes", out var sim) && sim.TryGetInt32(out int newInterval) && newInterval >= 1 && newInterval <= 1440)
+                if (updateObj.TryGetProperty("kioskDisplayName", out var kn) && !string.IsNullOrWhiteSpace(kn.GetString()))
+                {
+                    _settings.KioskDisplayName = kn.GetString()!.Trim();
+                    updated = true;
+                }
+
+                if (updateObj.TryGetProperty("hotelName", out var hn) && !string.IsNullOrWhiteSpace(hn.GetString()))
+                {
+                    _settings.HotelName = hn.GetString()!.Trim();
+                    updated = true;
+                }
+
+                if (updateObj.TryGetProperty("homePageUrl", out var hp) && !string.IsNullOrWhiteSpace(hp.GetString()))
+                {
+                    _settings.HomePageUrl = hp.GetString()!.Trim();
+                    updated = true;
+                }
+
+                if (updateObj.TryGetProperty("lockdownModeEnabled", out var lm) &&
+                    (lm.ValueKind == JsonValueKind.True || lm.ValueKind == JsonValueKind.False))
+                {
+                    _settings.LockdownModeEnabled = lm.GetBoolean();
+                    updated = true;
+                }
+
+                if (updateObj.TryGetProperty("enableScreenSaver", out var ess) &&
+                    (ess.ValueKind == JsonValueKind.True || ess.ValueKind == JsonValueKind.False))
+                {
+                    _settings.EnableScreenSaver = ess.GetBoolean();
+                    updated = true;
+                }
+
+                if (updateObj.TryGetProperty("idleTimeoutSeconds", out var its) && its.TryGetInt32(out int sec) && sec >= 15)
+                {
+                    _settings.IdleTimeoutSeconds = sec;
+                    _settings.IdleTimeoutMinutes = (int)Math.Ceiling(sec / 60.0);
+                    updated = true;
+                }
+
+                if (updateObj.TryGetProperty("allowedApps", out var aa) && aa.ValueKind == JsonValueKind.Array)
+                {
+                    var appsList = JsonSerializer.Deserialize<List<AllowedApp>>(aa.GetRawText());
+                    if (appsList != null && appsList.Count > 0)
                     {
-                        _settings.SyncIntervalMinutes = newInterval;
-                        _heartbeatTimer.Interval = GetEffectiveIntervalMs(_settings);
+                        _settings.AllowedApps = appsList;
                         updated = true;
-                    }
-
-                    if (updateObj.TryGetProperty("kioskDisplayName", out var kn) && !string.IsNullOrWhiteSpace(kn.GetString()))
-                    {
-                        _settings.KioskDisplayName = kn.GetString()!.Trim();
-                        updated = true;
-                    }
-
-                    if (updateObj.TryGetProperty("hotelName", out var hn) && !string.IsNullOrWhiteSpace(hn.GetString()))
-                    {
-                        _settings.HotelName = hn.GetString()!.Trim();
-                        updated = true;
-                    }
-
-                    if (updateObj.TryGetProperty("homePageUrl", out var hp) && !string.IsNullOrWhiteSpace(hp.GetString()))
-                    {
-                        _settings.HomePageUrl = hp.GetString()!.Trim();
-                        updated = true;
-                    }
-
-                    if (updateObj.TryGetProperty("lockdownModeEnabled", out var lm) &&
-                        (lm.ValueKind == JsonValueKind.True || lm.ValueKind == JsonValueKind.False))
-                    {
-                        _settings.LockdownModeEnabled = lm.GetBoolean();
-                        updated = true;
-                    }
-
-                    if (updateObj.TryGetProperty("enableScreenSaver", out var ess) &&
-                        (ess.ValueKind == JsonValueKind.True || ess.ValueKind == JsonValueKind.False))
-                    {
-                        _settings.EnableScreenSaver = ess.GetBoolean();
-                        updated = true;
-                    }
-
-                    if (updateObj.TryGetProperty("idleTimeoutSeconds", out var its) && its.TryGetInt32(out int sec) && sec >= 15)
-                    {
-                        _settings.IdleTimeoutSeconds = sec;
-                        _settings.IdleTimeoutMinutes = (int)Math.Ceiling(sec / 60.0);
-                        updated = true;
-                    }
-
-                    if (updateObj.TryGetProperty("allowedApps", out var aa) && aa.ValueKind == JsonValueKind.Array)
-                    {
-                        var appsList = JsonSerializer.Deserialize<List<AllowedApp>>(aa.GetRawText());
-                        if (appsList != null && appsList.Count > 0)
-                        {
-                            _settings.AllowedApps = appsList;
-                            updated = true;
-                        }
-                    }
-
-                    if (updateObj.TryGetProperty("blockedDomains", out var bd) && bd.ValueKind == JsonValueKind.Array)
-                    {
-                        var domains = new List<string>();
-                        foreach (var elem in bd.EnumerateArray())
-                        {
-                            if (elem.GetString() is string s) domains.Add(s);
-                        }
-                        if (domains.Count > 0)
-                        {
-                            _settings.BlockedDomains = domains;
-                            updated = true;
-                        }
-                    }
-
-                    if (updateObj.TryGetProperty("blockedKeywords", out var bk) && bk.ValueKind == JsonValueKind.Array)
-                    {
-                        var keywords = new List<string>();
-                        foreach (var elem in bk.EnumerateArray())
-                        {
-                            if (elem.GetString() is string s) keywords.Add(s);
-                        }
-                        if (keywords.Count > 0)
-                        {
-                            _settings.BlockedKeywords = keywords;
-                            updated = true;
-                        }
-                    }
-
-                    if (updated)
-                    {
-                        RemoteConfigReceived?.Invoke(this, _settings);
                     }
                 }
-                catch (Exception ex)
+
+                if (updateObj.TryGetProperty("blockedDomains", out var bd) && bd.ValueKind == JsonValueKind.Array)
                 {
-                    Debug.WriteLine($"Error processing remote config update: {ex.Message}");
+                    var domains = new List<string>();
+                    foreach (var elem in bd.EnumerateArray())
+                    {
+                        if (elem.GetString() is string s) domains.Add(s);
+                    }
+                    if (domains.Count > 0)
+                    {
+                        _settings.BlockedDomains = domains;
+                        updated = true;
+                    }
                 }
+
+                if (updateObj.TryGetProperty("blockedKeywords", out var bk) && bk.ValueKind == JsonValueKind.Array)
+                {
+                    var keywords = new List<string>();
+                    foreach (var elem in bk.EnumerateArray())
+                    {
+                        if (elem.GetString() is string s) keywords.Add(s);
+                    }
+                    if (keywords.Count > 0)
+                    {
+                        _settings.BlockedKeywords = keywords;
+                        updated = true;
+                    }
+                }
+
+                if (updated)
+                {
+                    RemoteConfigReceived?.Invoke(this, _settings);
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"Error processing remote config update: {ex.Message}");
             }
         }
 
@@ -481,6 +647,7 @@ namespace KioskBiz.Services
 
         public void Dispose()
         {
+            StopSseListener();
             _heartbeatTimer.Stop();
             _heartbeatTimer.Dispose();
             _liveViewTimer.Stop();
