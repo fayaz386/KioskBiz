@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
@@ -50,12 +51,15 @@ namespace KioskBiz.Controls
                 _isInitialized = true;
                 var core = WebViewHost.CoreWebView2;
 
-                // Use native Chromium version without Edge token so Google treats browser as standard Chrome
+                // Use native Chromium version without Edge token AND override Chromium Client Hints (Sec-CH-UA)
+                // via DevTools Protocol so Google recognizes the browser as Google Chrome and stops showing "Choose Chrome"
                 string defaultUa = core.Settings.UserAgent;
-                if (!string.IsNullOrWhiteSpace(defaultUa))
-                {
-                    core.Settings.UserAgent = Regex.Replace(defaultUa, @"\s+Edg/\S+", "");
-                }
+                string chromeUa = !string.IsNullOrWhiteSpace(defaultUa)
+                    ? Regex.Replace(defaultUa, @"\s+Edg/\S+", "")
+                    : "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+                core.Settings.UserAgent = chromeUa;
+
+                await ApplyChromeIdentityViaCdpAsync(core, chromeUa);
 
                 // Disable all browser-level popups, password prompts, autofill popups, and script dialogs
                 core.Settings.IsPasswordAutosaveEnabled = false;
@@ -68,6 +72,7 @@ namespace KioskBiz.Controls
                 core.SourceChanged += CoreWebView2_SourceChanged;
                 core.ContentLoading += (s, e) => LoadingBar.Visibility = Visibility.Visible;
                 core.DOMContentLoaded += (s, e) => LoadingBar.Visibility = Visibility.Collapsed;
+                core.NavigationCompleted += CoreWebView2_NavigationCompleted;
                 core.DownloadStarting += CoreWebView2_DownloadStarting;
                 core.PermissionRequested += CoreWebView2_PermissionRequested;
                 core.NewWindowRequested += CoreWebView2_NewWindowRequested;
@@ -89,6 +94,64 @@ namespace KioskBiz.Controls
             {
                 TxtStatus.Text = $"WebView2 Initialization Error: {ex.Message}";
             }
+        }
+
+        private static async System.Threading.Tasks.Task ApplyChromeIdentityViaCdpAsync(CoreWebView2 core, string chromeUa)
+        {
+            try
+            {
+                string major = "131";
+                var m = Regex.Match(chromeUa, @"Chrome/(\d+)");
+                if (m.Success) major = m.Groups[1].Value;
+                string fullVer = $"{major}.0.0.0";
+
+                var payload = new
+                {
+                    userAgent = chromeUa,
+                    platform = "Win32",
+                    userAgentMetadata = new
+                    {
+                        brands = new[]
+                        {
+                            new { brand = "Google Chrome", version = major },
+                            new { brand = "Chromium", version = major },
+                            new { brand = "Not_A Brand", version = "24" }
+                        },
+                        fullVersionList = new[]
+                        {
+                            new { brand = "Google Chrome", version = fullVer },
+                            new { brand = "Chromium", version = fullVer },
+                            new { brand = "Not_A Brand", version = "24.0.0.0" }
+                        },
+                        fullVersion = fullVer,
+                        platform = "Windows",
+                        platformVersion = "15.0.0",
+                        architecture = "x86",
+                        model = "",
+                        mobile = false,
+                        bitness = "64",
+                        wow64 = false
+                    }
+                };
+
+                string json = JsonSerializer.Serialize(payload);
+                await core.CallDevToolsProtocolMethodAsync("Emulation.setUserAgentOverride", json);
+            }
+            catch { }
+        }
+
+        private async void CoreWebView2_NavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
+        {
+            if (WebViewHost.CoreWebView2 == null) return;
+            try
+            {
+                string url = WebViewHost.CoreWebView2.Source ?? string.Empty;
+                if (url.Contains("google.", StringComparison.OrdinalIgnoreCase))
+                {
+                    await WebViewHost.CoreWebView2.ExecuteScriptAsync("if (window.__kioskHideGooglePromos) window.__kioskHideGooglePromos();");
+                }
+            }
+            catch { }
         }
 
         private void CoreWebView2_PermissionRequested(object? sender, CoreWebView2PermissionRequestedEventArgs e)
@@ -222,6 +285,8 @@ namespace KioskBiz.Controls
 
     function injectPromoCss() {
         if (document.getElementById('kioskbiz-anti-promo-style')) return;
+        const target = document.head || document.documentElement;
+        if (!target) return;
         const style = document.createElement('style');
         style.id = 'kioskbiz-anti-promo-style';
         style.textContent = `
@@ -235,68 +300,110 @@ namespace KioskBiz.Controls
             [aria-label*=""Download Chrome"" i] {
                 display: none !important;
                 visibility: hidden !important;
+                opacity: 0 !important;
                 pointer-events: none !important;
+                height: 0 !important;
+                overflow: hidden !important;
             }
         `;
-        (document.head || document.documentElement).appendChild(style);
+        target.appendChild(style);
+    }
+
+    function isInsideSearchResultsOrSearchForm(el) {
+        if (!el || !el.closest) return false;
+        if (el.closest('#search, #rso, #center_col')) return true;
+        const f = el.closest('form');
+        if (f && f.querySelector('textarea[name=""q""], input[name=""q""]')) return true;
+        return false;
+    }
+
+    function hidePromoRootFromElement(el) {
+        if (!el || isInsideSearchResultsOrSearchForm(el)) return;
+        let card = el;
+        while (card.parentElement && card.parentElement !== document.body && card.parentElement !== document.documentElement) {
+            const parent = card.parentElement;
+            if (parent.querySelector('textarea[name=""q""], input[name=""q""], #searchform, #search, #rso')) {
+                break;
+            }
+            card = parent;
+        }
+        if (card && card !== document.body && card !== document.documentElement) {
+            card.style.setProperty('display', 'none', 'important');
+            card.style.setProperty('visibility', 'hidden', 'important');
+        }
+    }
+
+    function scanRoot(root) {
+        if (!root || !root.querySelectorAll) return;
+
+        // Hide callout iframes
+        root.querySelectorAll('iframe[name=""callout""], iframe[src*=""callout""]').forEach(el => {
+            el.style.setProperty('display', 'none', 'important');
+        });
+
+        // Scan dialogs, links, buttons, headings, and promo containers (including inside <form> promo cards with checkboxes!)
+        const nodes = root.querySelectorAll('div[role=""dialog""], g-dialog, mobile-promo, [data-promo-id], a[href*=""chrome""], button, [role=""button""], h1, h2, h3, div, span, p');
+        for (const el of nodes) {
+            // Check shadow DOMs too
+            if (el.shadowRoot) scanRoot(el.shadowRoot);
+
+            if (el.style && el.style.display === 'none') continue;
+            if (isInsideSearchResultsOrSearchForm(el)) continue;
+
+            // Only check leaf/small text elements so we match the actual promo card, never large page wrappers
+            if (el.children && el.children.length > 6) continue;
+            const txt = (el.textContent || el.getAttribute?.('aria-label') || '').trim().toLowerCase();
+            if (!txt || txt.length > 300) continue;
+
+            if (promoPhrases.some(p => txt.includes(p))) {
+                hidePromoRootFromElement(el);
+            }
+        }
     }
 
     function hideGooglePromos() {
         injectPromoCss();
         if (!document.body) return;
 
-        // If we are inside an embedded callout promo iframe, hide the whole frame content
+        // If inside an embedded callout promo iframe, hide the whole frame immediately
         if (window.self !== window.top) {
-            const frameText = (document.body.innerText || '').toLowerCase();
+            const frameText = (document.body.innerText || document.body.textContent || '').toLowerCase();
             if (promoPhrases.some(p => frameText.includes(p))) {
                 document.documentElement.style.setProperty('display', 'none', 'important');
                 return;
             }
         }
 
-        // Hide callout iframes on the main page
-        document.querySelectorAll('iframe[name=""callout""], iframe[src*=""callout""]').forEach(el => {
-            el.style.setProperty('display', 'none', 'important');
-        });
+        scanRoot(document);
+    }
 
-        // On Google home/non-search pages, detect and hide floating Chrome promo cards
-        const candidates = document.querySelectorAll('div[role=""dialog""], g-dialog, a[href*=""google.com/chrome""], button, [role=""button""]');
-        for (const el of candidates) {
-            if (el.closest('#search, #rso, #center_col, form')) continue;
-            const txt = (el.innerText || el.getAttribute('aria-label') || '').toLowerCase();
-            const isChromeHref = el.tagName === 'A' && (el.getAttribute('href') || '').toLowerCase().includes('google.com/chrome');
-            if (!isChromeHref && !promoPhrases.some(p => txt.includes(p))) continue;
+    window.__kioskHideGooglePromos = hideGooglePromos;
 
-            // Walk up to the floating promo card container without touching the search form or body
-            let card = el;
-            while (card.parentElement && card.parentElement !== document.body && card.parentElement !== document.documentElement) {
-                const parent = card.parentElement;
-                if (parent.querySelector('textarea[name=""q""], input[name=""q""], #searchform, #search, #rso')) {
-                    break;
-                }
-                card = parent;
+    function bootObserver() {
+        hideGooglePromos();
+        try {
+            const target = document.body || document.documentElement;
+            if (target && !window.__kioskPromoObserverStarted) {
+                window.__kioskPromoObserverStarted = true;
+                const observer = new MutationObserver(() => hideGooglePromos());
+                observer.observe(target, { childList: true, subtree: true });
             }
-            if (card && card !== document.body && card !== document.documentElement) {
-                card.style.setProperty('display', 'none', 'important');
-            }
-        }
+        } catch (e) {}
+
+        // Also run a short timed sweep for async-injected Google promo cards
+        let ticks = 0;
+        const iv = setInterval(() => {
+            hideGooglePromos();
+            if (++ticks >= 25) clearInterval(iv);
+        }, 400);
     }
 
     if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', hideGooglePromos);
+        document.addEventListener('DOMContentLoaded', bootObserver);
+        window.addEventListener('load', hideGooglePromos);
     } else {
-        hideGooglePromos();
+        bootObserver();
     }
-
-    try {
-        const observer = new MutationObserver(() => hideGooglePromos());
-        const startObserver = () => {
-            if (document.documentElement) {
-                observer.observe(document.documentElement, { childList: true, subtree: true });
-            }
-        };
-        startObserver();
-    } catch (e) {}
 })();
 ";
         }
