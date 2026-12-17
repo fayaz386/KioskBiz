@@ -5,7 +5,7 @@ module.exports = {
             script: './server.js',
             cwd: __dirname,
             env: {
-                PORT: 5060,
+                PORT: 5055,
                 HOST: '0.0.0.0'
             }
         }
