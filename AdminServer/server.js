@@ -25,8 +25,23 @@ if (!fs.existsSync(SCREENS_DIR)) {
 
 function getOnlineThresholdMs(kioskInfo) {
     const mins = Math.max(1, parseInt(kioskInfo?.syncIntervalMinutes || portalConfig?.defaultSyncIntervalMinutes || 30, 10));
-    // Stay online for 2 full intervals + 2 minutes grace before marking Offline
+    // Legacy fallback: stay online for 2 full intervals + 2 minutes grace before marking Offline
     return (mins * 2 + 2) * 60 * 1000;
+}
+
+const SSE_DISCONNECT_GRACE_MS = 25000; // Mark offline 25s after SSE drops (avoids false alarms during quick reconnects)
+
+function isKioskCurrentlyOnline(id, data, now = Date.now()) {
+    const client = kioskSseClients.get(id);
+    const sseConnected = !!(client && !client.writableEnded && !client.destroyed);
+    if (sseConnected) return true;
+
+    // For kiosks using the persistent SSE channel (v2.2+), closing the app or turning off the PC drops SSE immediately
+    if (data.hasEverConnectedSse) {
+        return data.sseDisconnectedAt > 0 && (now - data.sseDisconnectedAt) < SSE_DISCONNECT_GRACE_MS;
+    }
+
+    return (now - data.lastSeenMs) < getOnlineThresholdMs(data.info);
 }
 
 function getSafeScreenFilePath(kioskId) {
@@ -206,21 +221,25 @@ function logEvent(type, kioskName, message) {
 
 loadPersistedData();
 
-// Background offline detector so Activity Log captures dropouts cleanly
+// Background offline detector so Activity Log captures closed apps / powered-off PCs within ~25-35s
 setInterval(() => {
     const now = Date.now();
-    for (const [, data] of kiosks.entries()) {
-        const thresholdMs = getOnlineThresholdMs(data.info);
-        if (data.wasOnline && (now - data.lastSeenMs) >= thresholdMs) {
+    for (const [id, data] of kiosks.entries()) {
+        const onlineNow = isKioskCurrentlyOnline(id, data, now);
+        if (data.wasOnline && !onlineNow) {
             data.wasOnline = false;
-            logEvent('offline', data.info.kioskName || data.info.machineName, `Kiosk went offline (missed scheduled ${data.info.syncIntervalMinutes || 30}m check-in).`);
+            const label = data.info.customLabel || data.info.kioskName || data.info.machineName;
+            const reason = data.hasEverConnectedSse
+                ? 'Kiosk went offline (KioskBiz closed, computer turned off, or network disconnected).'
+                : `Kiosk went offline (missed scheduled ${data.info.syncIntervalMinutes || 30}m check-in).`;
+            logEvent('offline', label, reason);
         }
     }
     // Prune expired admin sessions
     for (const [token, sess] of sessions.entries()) {
         if (sess.expiresAt < now) sessions.delete(token);
     }
-}, 30000);
+}, 10000);
 
 // ---------- HTTP Helpers ----------
 
@@ -367,8 +386,8 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && pathname === '/health') {
         const now = Date.now();
         let online = 0;
-        for (const [, d] of kiosks.entries()) {
-            if ((now - d.lastSeenMs) < getOnlineThresholdMs(d.info)) online++;
+        for (const [id, d] of kiosks.entries()) {
+            if (isKioskCurrentlyOnline(id, d, now)) online++;
         }
         return sendJson(res, 200, { status: 'ok', totalKiosks: kiosks.size, onlineKiosks: online, serverTime: new Date().toISOString() });
     }
@@ -398,6 +417,11 @@ const server = http.createServer(async (req, res) => {
             try { prev.end(); } catch { }
         }
 
+        // Enable TCP keepalive so sudden power loss / network unplug is detected quickly
+        if (req.socket && typeof req.socket.setKeepAlive === 'function') {
+            req.socket.setKeepAlive(true, 15000);
+        }
+
         res.writeHead(200, {
             'Content-Type': 'text/event-stream; charset=utf-8',
             'Cache-Control': 'no-cache, no-transform',
@@ -410,8 +434,15 @@ const server = http.createServer(async (req, res) => {
         // Flush any already-queued command/config immediately upon connect
         const existing = kiosks.get(kioskId);
         if (existing) {
+            const wasOffline = !existing.wasOnline;
             existing.lastSeenMs = Date.now();
             existing.wasOnline = true;
+            existing.hasEverConnectedSse = true;
+            existing.sseDisconnectedAt = 0;
+            if (wasOffline) {
+                const label = existing.info.customLabel || existing.info.kioskName || existing.info.machineName;
+                logEvent('online', label, `Kiosk reconnected live (${getClientIp(req)}).`);
+            }
             if (existing.queuedCommand) {
                 if (pushSseToKiosk(kioskId, 'command', existing.queuedCommand)) {
                     existing.queuedCommand = null;
@@ -427,6 +458,11 @@ const server = http.createServer(async (req, res) => {
         req.on('close', () => {
             if (kioskSseClients.get(kioskId) === res) {
                 kioskSseClients.delete(kioskId);
+                const k = kiosks.get(kioskId);
+                if (k) {
+                    k.hasEverConnectedSse = true;
+                    k.sseDisconnectedAt = Date.now();
+                }
             }
         });
         return;
@@ -651,7 +687,7 @@ const server = http.createServer(async (req, res) => {
             const list = [];
             for (const [id, data] of kiosks.entries()) {
                 const sseConnected = kioskSseClients.has(id) && !kioskSseClients.get(id).writableEnded;
-                const isOnline = sseConnected || (now - data.lastSeenMs) < getOnlineThresholdMs(data.info);
+                const isOnline = isKioskCurrentlyOnline(id, data, now);
                 const frame = screenFrames.get(id);
                 const intervalMins = data.info.syncIntervalMinutes || portalConfig.defaultSyncIntervalMinutes || 30;
                 list.push({
