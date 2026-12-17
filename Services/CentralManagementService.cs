@@ -132,6 +132,7 @@ namespace KioskBiz.Services
             try
             {
                 using var req = new HttpRequestMessage(HttpMethod.Get, $"{serverUrl}/api/kiosk/ping");
+                req.Headers.Add("ngrok-skip-browser-warning", "true");
                 if (!string.IsNullOrWhiteSpace(apiKey))
                 {
                     req.Headers.Add("X-Kiosk-Key", apiKey.Trim());
@@ -217,6 +218,7 @@ namespace KioskBiz.Services
                 {
                     Content = JsonContent.Create(payload)
                 };
+                request.Headers.Add("ngrok-skip-browser-warning", "true");
                 if (!string.IsNullOrWhiteSpace(_settings.CentralApiKey))
                 {
                     request.Headers.Add("X-Kiosk-Key", _settings.CentralApiKey.Trim());
@@ -425,6 +427,7 @@ namespace KioskBiz.Services
                     Content = new ByteArrayContent(jpegBytes)
                 };
                 request.Content.Headers.ContentType = new MediaTypeHeaderValue("image/jpeg");
+                request.Headers.Add("ngrok-skip-browser-warning", "true");
                 if (!string.IsNullOrWhiteSpace(_settings.CentralApiKey))
                 {
                     request.Headers.Add("X-Kiosk-Key", _settings.CentralApiKey.Trim());
