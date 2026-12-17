@@ -1,21 +1,299 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
-const url = require('url');
+const crypto = require('crypto');
 
-const PORT = 5050;
+const PORT = parseInt(process.env.PORT || '5050', 10);
+const HOST = process.env.HOST || '0.0.0.0';
+const DATA_DIR = path.join(__dirname, 'data');
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const CONFIG_FILE = path.join(DATA_DIR, 'portal_config.json');
+const KIOSKS_FILE = path.join(DATA_DIR, 'kiosks.json');
+const EVENTS_FILE = path.join(DATA_DIR, 'events.json');
 
-// In-memory store for connected kiosks & queued commands/configs
-const kiosks = new Map(); // kioskId -> { info, lastSeen, queuedCommand, queuedConfig }
+const ONLINE_THRESHOLD_MS = 20000; // Offline if no heartbeat for 20s
+const MAX_SCREEN_BYTES = 3 * 1024 * 1024; // 3 MB safety limit
+const MAX_EVENTS = 250;
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 
-const server = http.createServer((req, res) => {
-    const parsedUrl = url.parse(req.url, true);
-    const pathname = parsedUrl.pathname;
+if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+}
 
-    // Enable CORS
+// ---------- Password Hashing & Portal Config ----------
+
+function hashPassword(password, salt = crypto.randomBytes(16).toString('hex')) {
+    const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+    return `${salt}:${derived}`;
+}
+
+function verifyPassword(password, storedHash) {
+    if (!storedHash || !storedHash.includes(':')) return false;
+    const [salt, keyHex] = storedHash.split(':');
+    const derived = crypto.scryptSync(password, salt, 64);
+    const keyBuf = Buffer.from(keyHex, 'hex');
+    if (derived.length !== keyBuf.length) return false;
+    return crypto.timingSafeEqual(derived, keyBuf);
+}
+
+function loadPortalConfig() {
+    let cfg = null;
+    try {
+        if (fs.existsSync(CONFIG_FILE)) {
+            cfg = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+        }
+    } catch (e) {
+        console.error('Error loading portal_config.json:', e.message);
+    }
+
+    if (!cfg) {
+        cfg = {
+            adminUsername: process.env.ADMIN_USER || 'admin',
+            adminPasswordHash: hashPassword(process.env.ADMIN_PASS || 'admin123'),
+            kioskApiKey: process.env.KIOSK_API_KEY || 'kioskbiz-secret-2026',
+            createdAt: new Date().toISOString()
+        };
+        savePortalConfig(cfg);
+    } else {
+        // Allow environment variables to override on live servers if explicitly supplied
+        if (process.env.ADMIN_USER) cfg.adminUsername = process.env.ADMIN_USER;
+        if (process.env.ADMIN_PASS) cfg.adminPasswordHash = hashPassword(process.env.ADMIN_PASS);
+        if (process.env.KIOSK_API_KEY) cfg.kioskApiKey = process.env.KIOSK_API_KEY;
+    }
+    return cfg;
+}
+
+function savePortalConfig(cfg) {
+    try {
+        fs.writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2), 'utf8');
+    } catch (e) {
+        console.error('Error saving portal_config.json:', e.message);
+    }
+}
+
+let portalConfig = loadPortalConfig();
+
+// ---------- Persistent Kiosk Store & Event Log ----------
+
+const kiosks = new Map(); // kioskId -> persisted metadata + runtime queues
+const screenFrames = new Map(); // kioskId -> { buffer: Buffer, updatedAt: number, mode: string }
+const sessions = new Map(); // token -> { username, expiresAt }
+let events = [];
+
+function loadPersistedData() {
+    try {
+        if (fs.existsSync(KIOSKS_FILE)) {
+            const arr = JSON.parse(fs.readFileSync(KIOSKS_FILE, 'utf8'));
+            if (Array.isArray(arr)) {
+                for (const item of arr) {
+                    if (item && item.kioskId) {
+                        kiosks.set(item.kioskId, {
+                            info: item,
+                            lastSeenMs: item.lastSeen ? Date.parse(item.lastSeen) || 0 : 0,
+                            wasOnline: false,
+                            queuedCommand: null,
+                            queuedConfig: null,
+                            liveViewUntil: 0,
+                            lastThumbAt: 0
+                        });
+                    }
+                }
+            }
+        }
+    } catch (e) {
+        console.error('Error loading kiosks.json:', e.message);
+    }
+
+    try {
+        if (fs.existsSync(EVENTS_FILE)) {
+            const arr = JSON.parse(fs.readFileSync(EVENTS_FILE, 'utf8'));
+            if (Array.isArray(arr)) events = arr.slice(0, MAX_EVENTS);
+        }
+    } catch (e) {
+        console.error('Error loading events.json:', e.message);
+    }
+}
+
+let saveKiosksTimer = null;
+function scheduleSaveKiosks() {
+    if (saveKiosksTimer) return;
+    saveKiosksTimer = setTimeout(() => {
+        saveKiosksTimer = null;
+        try {
+            const list = Array.from(kiosks.values()).map(k => k.info);
+            fs.writeFileSync(KIOSKS_FILE, JSON.stringify(list, null, 2), 'utf8');
+        } catch (e) {
+            console.error('Error saving kiosks.json:', e.message);
+        }
+    }, 1000);
+}
+
+function logEvent(type, kioskName, message) {
+    const entry = {
+        id: crypto.randomBytes(6).toString('hex'),
+        timestamp: new Date().toISOString(),
+        type, // 'online' | 'offline' | 'command' | 'config' | 'auth' | 'system'
+        kioskName: kioskName || 'Portal',
+        message
+    };
+    events.unshift(entry);
+    if (events.length > MAX_EVENTS) events.length = MAX_EVENTS;
+    try {
+        fs.writeFileSync(EVENTS_FILE, JSON.stringify(events, null, 2), 'utf8');
+    } catch { }
+}
+
+loadPersistedData();
+
+// Background offline detector so Activity Log captures dropouts cleanly
+setInterval(() => {
+    const now = Date.now();
+    for (const [, data] of kiosks.entries()) {
+        if (data.wasOnline && (now - data.lastSeenMs) >= ONLINE_THRESHOLD_MS) {
+            data.wasOnline = false;
+            logEvent('offline', data.info.kioskName || data.info.machineName, 'Kiosk went offline (missed heartbeat).');
+        }
+    }
+    // Prune expired admin sessions
+    for (const [token, sess] of sessions.entries()) {
+        if (sess.expiresAt < now) sessions.delete(token);
+    }
+}, 5000);
+
+// ---------- HTTP Helpers ----------
+
+let liveWallUntil = 0;
+
+function getClientIp(req) {
+    const xff = req.headers['x-forwarded-for'];
+    if (xff) {
+        return String(xff).split(',')[0].trim();
+    }
+    const addr = req.socket.remoteAddress || '127.0.0.1';
+    return addr.replace(/^::ffff:/, '');
+}
+
+function parseCookies(req) {
+    const out = {};
+    const header = req.headers.cookie || '';
+    header.split(';').forEach(pair => {
+        const idx = pair.indexOf('=');
+        if (idx > 0) {
+            const k = pair.slice(0, idx).trim();
+            const v = pair.slice(idx + 1).trim();
+            out[k] = decodeURIComponent(v);
+        }
+    });
+    return out;
+}
+
+function getAuthenticatedAdmin(req) {
+    const cookies = parseCookies(req);
+    const token = cookies['kioskbiz_session'];
+    if (!token) return null;
+    const sess = sessions.get(token);
+    if (!sess || sess.expiresAt < Date.now()) {
+        if (sess) sessions.delete(token);
+        return null;
+    }
+    return sess;
+}
+
+function isKioskAuthorized(req) {
+    const expected = (portalConfig.kioskApiKey || '').trim();
+    if (!expected) return true;
+    const provided = String(req.headers['x-kiosk-key'] || '').trim();
+    if (provided.length !== expected.length) return false;
+    return crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(expected));
+}
+
+function sendJson(res, statusCode, obj) {
+    res.writeHead(statusCode, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store'
+    });
+    res.end(JSON.stringify(obj));
+}
+
+function readJsonBody(req, maxBytes = 1024 * 1024) {
+    return new Promise((resolve, reject) => {
+        let size = 0;
+        const chunks = [];
+        req.on('data', chunk => {
+            size += chunk.length;
+            if (size > maxBytes) {
+                reject(new Error('Payload too large'));
+                req.destroy();
+                return;
+            }
+            chunks.push(chunk);
+        });
+        req.on('end', () => {
+            try {
+                const raw = Buffer.concat(chunks).toString('utf8');
+                resolve(raw ? JSON.parse(raw) : {});
+            } catch (e) {
+                reject(new Error('Invalid JSON payload'));
+            }
+        });
+        req.on('error', reject);
+    });
+}
+
+function readRawBody(req, maxBytes = MAX_SCREEN_BYTES) {
+    return new Promise((resolve, reject) => {
+        let size = 0;
+        const chunks = [];
+        req.on('data', chunk => {
+            size += chunk.length;
+            if (size > maxBytes) {
+                reject(new Error('Image payload too large'));
+                req.destroy();
+                return;
+            }
+            chunks.push(chunk);
+        });
+        req.on('end', () => resolve(Buffer.concat(chunks)));
+        req.on('error', reject);
+    });
+}
+
+function serveStaticFile(res, filePath) {
+    const ext = path.extname(filePath).toLowerCase();
+    const mimeTypes = {
+        '.html': 'text/html; charset=utf-8',
+        '.css': 'text/css; charset=utf-8',
+        '.js': 'application/javascript; charset=utf-8',
+        '.json': 'application/json; charset=utf-8',
+        '.svg': 'image/svg+xml',
+        '.png': 'image/png',
+        '.ico': 'image/x-icon'
+    };
+
+    fs.readFile(filePath, (err, content) => {
+        if (err) {
+            res.writeHead(404, { 'Content-Type': 'text/plain' });
+            res.end('404 Not Found');
+            return;
+        }
+        res.writeHead(200, {
+            'Content-Type': mimeTypes[ext] || 'application/octet-stream',
+            'Cache-Control': 'no-cache'
+        });
+        res.end(content);
+    });
+}
+
+// ---------- HTTP Server ----------
+
+const server = http.createServer(async (req, res) => {
+    const parsedUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    const pathname = parsedUrl.pathname || '/';
+    const query = parsedUrl.searchParams;
+
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Kiosk-Key');
 
     if (req.method === 'OPTIONS') {
         res.writeHead(204);
@@ -23,439 +301,442 @@ const server = http.createServer((req, res) => {
         return;
     }
 
-    // API: Heartbeat from Kiosk App
+    // ---------- Public Health Check ----------
+    if (req.method === 'GET' && pathname === '/health') {
+        const now = Date.now();
+        let online = 0;
+        for (const [, d] of kiosks.entries()) {
+            if ((now - d.lastSeenMs) < ONLINE_THRESHOLD_MS) online++;
+        }
+        return sendJson(res, 200, { status: 'ok', totalKiosks: kiosks.size, onlineKiosks: online, serverTime: new Date().toISOString() });
+    }
+
+    // ---------- Kiosk Endpoints (Protected by X-Kiosk-Key) ----------
+
+    if (req.method === 'GET' && pathname === '/api/kiosk/ping') {
+        if (!isKioskAuthorized(req)) {
+            return sendJson(res, 401, { success: false, error: 'Invalid Portal Connection Key' });
+        }
+        return sendJson(res, 200, { success: true, status: 'online', serverTime: new Date().toISOString(), version: '2.0.0' });
+    }
+
     if (pathname === '/api/kiosk/heartbeat') {
         if (req.method === 'GET') {
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ 
-                status: 'online', 
-                message: 'Heartbeat API endpoint is active. Kiosk applications send POST requests to this endpoint.' 
-            }));
-            return;
+            return sendJson(res, 200, { status: 'online', message: 'KioskBiz Heartbeat API active. POST heartbeats here.' });
         }
 
         if (req.method === 'POST') {
-            let body = '';
-        req.on('data', chunk => { body += chunk.toString(); });
-        req.on('end', () => {
+            if (!isKioskAuthorized(req)) {
+                return sendJson(res, 401, { success: false, error: 'Unauthorized kiosk key' });
+            }
+
             try {
-                const payload = JSON.parse(body || '{}');
-                const kioskId = payload.kioskId || payload.KioskId || 'unknown-kiosk';
-                
-                // Get remote IP address
-                const clientIp = req.socket.remoteAddress?.replace(/^.*:/, '') || '127.0.0.1';
+                const payload = await readJsonBody(req);
+                const kioskId = String(payload.kioskId || payload.KioskId || '').trim();
+                if (!kioskId) {
+                    return sendJson(res, 400, { success: false, error: 'kioskId is required' });
+                }
 
-                let existing = kiosks.get(kioskId) || { queuedCommand: null, queuedConfig: null };
+                const now = Date.now();
+                const remoteIp = getClientIp(req);
+                let existing = kiosks.get(kioskId);
+                const isNew = !existing;
 
-                const updatedInfo = {
-                    kioskId: kioskId,
-                    machineName: payload.machineName || payload.MachineName || 'Unknown PC',
-                    hotelName: payload.hotelName || payload.HotelName || 'Default Hotel',
-                    ipAddress: clientIp,
+                if (!existing) {
+                    existing = {
+                        info: {},
+                        lastSeenMs: 0,
+                        wasOnline: false,
+                        queuedCommand: null,
+                        queuedConfig: null,
+                        liveViewUntil: 0,
+                        lastThumbAt: 0
+                    };
+                }
+
+                const displayName = existing.info.customLabel || payload.kioskName || payload.machineName || payload.MachineName || 'Unknown PC';
+
+                existing.info = {
+                    ...existing.info,
+                    kioskId,
+                    kioskName: payload.kioskName || payload.machineName || existing.info.kioskName || 'Unknown PC',
+                    customLabel: existing.info.customLabel || '',
+                    locationNote: existing.info.locationNote || '',
+                    machineName: payload.machineName || payload.MachineName || existing.info.machineName || 'Unknown PC',
+                    hotelName: payload.hotelName || payload.HotelName || existing.info.hotelName || 'Hotel Business Centre',
+                    loggedInUser: payload.loggedInUser || existing.info.loggedInUser || '',
+                    localIp: payload.localIp || existing.info.localIp || '',
+                    ipAddress: remoteIp,
                     lockdownEnabled: payload.lockdownEnabled ?? payload.LockdownEnabled ?? false,
+                    screenSaverActive: payload.screenSaverActive ?? false,
+                    allowRemoteLiveView: payload.allowRemoteLiveView ?? true,
+                    activeTab: payload.activeTab || 'Web Browser',
                     currentUrl: payload.currentUrl || payload.CurrentUrl || '',
-                    version: payload.version || payload.Version || '1.0.0',
-                    lastSeen: new Date().toISOString()
+                    homePageUrl: payload.homePageUrl || existing.info.homePageUrl || 'https://www.google.ca',
+                    idleTimeoutSeconds: payload.idleTimeoutSeconds || existing.info.idleTimeoutSeconds || 240,
+                    enableScreenSaver: payload.enableScreenSaver ?? existing.info.enableScreenSaver ?? true,
+                    uptimeMinutes: payload.uptimeMinutes ?? 0,
+                    memoryUsageMb: payload.memoryUsageMb ?? 0,
+                    version: payload.version || payload.Version || '2.0.0',
+                    lastSeen: new Date(now).toISOString()
                 };
 
-                kiosks.set(kioskId, {
-                    ...existing,
-                    info: updatedInfo,
-                    lastSeen: Date.now()
-                });
+                if (isNew) {
+                    logEvent('online', displayName, `New kiosk registered from ${remoteIp} (${existing.info.machineName}).`);
+                } else if (!existing.wasOnline) {
+                    logEvent('online', displayName, `Kiosk came back online (${remoteIp}).`);
+                }
 
-                // Prepare response
+                existing.lastSeenMs = now;
+                existing.wasOnline = true;
+                kiosks.set(kioskId, existing);
+                scheduleSaveKiosks();
+
+                const liveViewRequested = (now < existing.liveViewUntil || now < liveWallUntil);
+                const frame = screenFrames.get(kioskId);
+                const thumbnailRequested = !liveViewRequested && (!frame || (now - frame.updatedAt) > 30000) && (now - existing.lastThumbAt) > 25000;
+                if (thumbnailRequested) {
+                    existing.lastThumbAt = now;
+                }
+
                 const responseData = {
                     success: true,
-                    command: existing.queuedCommand ? { action: existing.queuedCommand } : null,
-                    configUpdate: existing.queuedConfig || null
+                    command: existing.queuedCommand || null,
+                    configUpdate: existing.queuedConfig || null,
+                    liveViewRequested,
+                    thumbnailRequested
                 };
 
-                // Clear one-time queued command/config after consumption
                 existing.queuedCommand = null;
                 existing.queuedConfig = null;
 
-                res.writeHead(200, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify(responseData));
+                return sendJson(res, 200, responseData);
             } catch (err) {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: err.message }));
+                return sendJson(res, 400, { success: false, error: err.message });
             }
+        }
+    }
+
+    // Kiosk Screen Upload (JPEG binary body)
+    if (req.method === 'POST' && pathname === '/api/kiosk/screen') {
+        if (!isKioskAuthorized(req)) {
+            return sendJson(res, 401, { success: false, error: 'Unauthorized kiosk key' });
+        }
+
+        const kioskId = String(query.get('kioskId') || '').trim();
+        const mode = String(query.get('mode') || 'live');
+        if (!kioskId) {
+            return sendJson(res, 400, { success: false, error: 'kioskId query parameter is required' });
+        }
+
+        try {
+            const buffer = await readRawBody(req, MAX_SCREEN_BYTES);
+            if (!buffer || buffer.length < 100) {
+                return sendJson(res, 400, { success: false, error: 'Empty or invalid image frame' });
+            }
+
+            const now = Date.now();
+            screenFrames.set(kioskId, {
+                buffer,
+                updatedAt: now,
+                mode,
+                sizeBytes: buffer.length
+            });
+
+            const k = kiosks.get(kioskId);
+            if (k) {
+                k.lastSeenMs = now;
+                k.info.lastSeen = new Date(now).toISOString();
+                const stillNeeded = (now < k.liveViewUntil || now < liveWallUntil);
+                if (mode === 'live' && !stillNeeded) {
+                    // Signal kiosk to stop 1-FPS streaming until an admin requests Live View again
+                    res.writeHead(204);
+                    res.end();
+                    return;
+                }
+            }
+
+            return sendJson(res, 200, { success: true, bytes: buffer.length });
+        } catch (err) {
+            return sendJson(res, 400, { success: false, error: err.message });
+        }
+    }
+
+    // ---------- Admin Authentication Endpoints ----------
+
+    if (req.method === 'GET' && pathname === '/api/auth/me') {
+        const sess = getAuthenticatedAdmin(req);
+        if (!sess) {
+            return sendJson(res, 200, { authenticated: false });
+        }
+        return sendJson(res, 200, { authenticated: true, username: sess.username });
+    }
+
+    if (req.method === 'POST' && pathname === '/api/auth/login') {
+        try {
+            const { username, password } = await readJsonBody(req);
+            if (
+                String(username || '').trim().toLowerCase() === portalConfig.adminUsername.toLowerCase() &&
+                verifyPassword(String(password || ''), portalConfig.adminPasswordHash)
+            ) {
+                const token = crypto.randomBytes(32).toString('hex');
+                sessions.set(token, {
+                    username: portalConfig.adminUsername,
+                    expiresAt: Date.now() + SESSION_TTL_MS
+                });
+                logEvent('auth', 'Portal', `Admin '${portalConfig.adminUsername}' signed in from ${getClientIp(req)}.`);
+                res.writeHead(200, {
+                    'Content-Type': 'application/json; charset=utf-8',
+                    'Set-Cookie': `kioskbiz_session=${token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`
+                });
+                res.end(JSON.stringify({ success: true, username: portalConfig.adminUsername }));
+                return;
+            }
+            return sendJson(res, 401, { success: false, error: 'Invalid username or password.' });
+        } catch (err) {
+            return sendJson(res, 400, { success: false, error: err.message });
+        }
+    }
+
+    if (req.method === 'POST' && pathname === '/api/auth/logout') {
+        const cookies = parseCookies(req);
+        if (cookies['kioskbiz_session']) {
+            sessions.delete(cookies['kioskbiz_session']);
+        }
+        res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Set-Cookie': 'kioskbiz_session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0'
         });
+        res.end(JSON.stringify({ success: true }));
         return;
     }
-}
 
-    // API: Admin Dashboard - Get All Kiosks Status
-    if (req.method === 'GET' && pathname === '/api/admin/kiosks') {
-        const kioskList = [];
-        const now = Date.now();
+    // ---------- Admin Protected API Routes ----------
 
-        for (const [id, data] of kiosks.entries()) {
-            const isOnline = (now - data.lastSeen) < 30000; // heartbeat within 30s
-            kioskList.push({
-                ...data.info,
-                isOnline
+    if (pathname.startsWith('/api/admin/')) {
+        const sess = getAuthenticatedAdmin(req);
+        if (!sess) {
+            return sendJson(res, 401, { success: false, error: 'Authentication required' });
+        }
+
+        // GET /api/admin/kiosks
+        if (req.method === 'GET' && pathname === '/api/admin/kiosks') {
+            const now = Date.now();
+            const list = [];
+            for (const [id, data] of kiosks.entries()) {
+                const isOnline = (now - data.lastSeenMs) < ONLINE_THRESHOLD_MS;
+                const frame = screenFrames.get(id);
+                list.push({
+                    ...data.info,
+                    displayName: data.info.customLabel || data.info.kioskName || data.info.machineName,
+                    isOnline,
+                    hasScreenFrame: !!frame,
+                    lastFrameAt: frame ? new Date(frame.updatedAt).toISOString() : null,
+                    lastFrameAgeSec: frame ? Math.max(0, Math.round((now - frame.updatedAt) / 1000)) : null,
+                    lastFrameSizeKb: frame ? Math.round(frame.sizeBytes / 1024) : null,
+                    liveViewActive: now < data.liveViewUntil || now < liveWallUntil
+                });
+            }
+            // Sort online first, then alphabetically by display name
+            list.sort((a, b) => {
+                if (a.isOnline !== b.isOnline) return a.isOnline ? -1 : 1;
+                return (a.displayName || '').localeCompare(b.displayName || '');
+            });
+            return sendJson(res, 200, list);
+        }
+
+        // GET /api/admin/kiosks/:id/screen
+        const screenMatch = pathname.match(/^\/api\/admin\/kiosks\/([^/]+)\/screen$/);
+        if (req.method === 'GET' && screenMatch) {
+            const kioskId = decodeURIComponent(screenMatch[1]);
+            const isLiveRequest = query.get('live') === '1' || query.get('live') === 'true';
+            const k = kiosks.get(kioskId);
+
+            if (k && isLiveRequest) {
+                k.liveViewUntil = Date.now() + 15000;
+            }
+
+            const frame = screenFrames.get(kioskId);
+            if (!frame || !frame.buffer) {
+                res.writeHead(404, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+                res.end(JSON.stringify({ success: false, error: 'No screen frame received yet' }));
+                return;
+            }
+
+            res.writeHead(200, {
+                'Content-Type': 'image/jpeg',
+                'Content-Length': frame.buffer.length,
+                'Cache-Control': 'no-store, no-cache, must-revalidate',
+                'X-Frame-Updated-At': String(frame.updatedAt),
+                'X-Frame-Mode': frame.mode || 'live'
+            });
+            res.end(frame.buffer);
+            return;
+        }
+
+        // POST /api/admin/live-ping (keeps Live View or Live Wall streaming)
+        if (req.method === 'POST' && pathname === '/api/admin/live-ping') {
+            try {
+                const { kioskId } = await readJsonBody(req);
+                const now = Date.now();
+                if (kioskId === 'ALL') {
+                    liveWallUntil = now + 15000;
+                } else if (kioskId && kiosks.has(kioskId)) {
+                    kiosks.get(kioskId).liveViewUntil = now + 15000;
+                }
+                return sendJson(res, 200, { success: true });
+            } catch (err) {
+                return sendJson(res, 400, { success: false, error: err.message });
+            }
+        }
+
+        // PATCH /api/admin/kiosks/:id (rename / set location note)
+        const kioskItemMatch = pathname.match(/^\/api\/admin\/kiosks\/([^/]+)$/);
+        if (req.method === 'PATCH' && kioskItemMatch) {
+            const kioskId = decodeURIComponent(kioskItemMatch[1]);
+            const k = kiosks.get(kioskId);
+            if (!k) return sendJson(res, 404, { success: false, error: 'Kiosk not found' });
+
+            try {
+                const body = await readJsonBody(req);
+                if (typeof body.customLabel === 'string') k.info.customLabel = body.customLabel.trim();
+                if (typeof body.locationNote === 'string') k.info.locationNote = body.locationNote.trim();
+                scheduleSaveKiosks();
+                logEvent('config', k.info.customLabel || k.info.machineName, 'Updated kiosk label/location in portal.');
+                return sendJson(res, 200, { success: true });
+            } catch (err) {
+                return sendJson(res, 400, { success: false, error: err.message });
+            }
+        }
+
+        // DELETE /api/admin/kiosks/:id (remove old/decommissioned kiosk)
+        if (req.method === 'DELETE' && kioskItemMatch) {
+            const kioskId = decodeURIComponent(kioskItemMatch[1]);
+            const k = kiosks.get(kioskId);
+            if (!k) return sendJson(res, 404, { success: false, error: 'Kiosk not found' });
+            const name = k.info.customLabel || k.info.kioskName || k.info.machineName;
+            kiosks.delete(kioskId);
+            screenFrames.delete(kioskId);
+            scheduleSaveKiosks();
+            logEvent('system', name, 'Removed kiosk from portal registry.');
+            return sendJson(res, 200, { success: true });
+        }
+
+        // POST /api/admin/command
+        if (req.method === 'POST' && pathname === '/api/admin/command') {
+            try {
+                const { kioskId, action, value } = await readJsonBody(req);
+                if (!kioskId || !action) {
+                    return sendJson(res, 400, { success: false, error: 'kioskId and action are required' });
+                }
+
+                const cmdObj = value ? { action, value } : { action };
+                if (kioskId === 'ALL') {
+                    for (const [, data] of kiosks.entries()) {
+                        data.queuedCommand = cmdObj;
+                    }
+                    logEvent('command', 'ALL KIOSKS', `Queued command '${action}' for all kiosks.`);
+                } else {
+                    const kiosk = kiosks.get(kioskId);
+                    if (!kiosk) return sendJson(res, 404, { success: false, error: 'Kiosk not found' });
+                    kiosk.queuedCommand = cmdObj;
+                    const label = kiosk.info.customLabel || kiosk.info.kioskName || kiosk.info.machineName;
+                    logEvent('command', label, `Queued command '${action}'${value ? ` (${value})` : ''}.`);
+                }
+
+                return sendJson(res, 200, { success: true, message: `Command '${action}' queued. It will execute within a few seconds.` });
+            } catch (err) {
+                return sendJson(res, 400, { success: false, error: err.message });
+            }
+        }
+
+        // POST /api/admin/config
+        if (req.method === 'POST' && pathname === '/api/admin/config') {
+            try {
+                const { kioskId, configUpdate } = await readJsonBody(req);
+                if (!kioskId || !configUpdate) {
+                    return sendJson(res, 400, { success: false, error: 'kioskId and configUpdate are required' });
+                }
+
+                if (kioskId === 'ALL') {
+                    for (const [, data] of kiosks.entries()) {
+                        data.queuedConfig = { ...(data.queuedConfig || {}), ...configUpdate };
+                    }
+                    logEvent('config', 'ALL KIOSKS', 'Pushed remote configuration update to all kiosks.');
+                } else {
+                    const kiosk = kiosks.get(kioskId);
+                    if (!kiosk) return sendJson(res, 404, { success: false, error: 'Kiosk not found' });
+                    kiosk.queuedConfig = { ...(kiosk.queuedConfig || {}), ...configUpdate };
+                    if (configUpdate.kioskDisplayName) {
+                        kiosk.info.customLabel = configUpdate.kioskDisplayName;
+                        scheduleSaveKiosks();
+                    }
+                    const label = kiosk.info.customLabel || kiosk.info.kioskName || kiosk.info.machineName;
+                    logEvent('config', label, 'Pushed remote configuration update.');
+                }
+
+                return sendJson(res, 200, { success: true, message: 'Configuration update queued for delivery.' });
+            } catch (err) {
+                return sendJson(res, 400, { success: false, error: err.message });
+            }
+        }
+
+        // GET /api/admin/events
+        if (req.method === 'GET' && pathname === '/api/admin/events') {
+            return sendJson(res, 200, events);
+        }
+
+        // GET /api/admin/settings
+        if (req.method === 'GET' && pathname === '/api/admin/settings') {
+            return sendJson(res, 200, {
+                adminUsername: portalConfig.adminUsername,
+                kioskApiKey: portalConfig.kioskApiKey,
+                port: PORT
             });
         }
 
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify(kioskList));
-        return;
-    }
-
-    // API: Admin Dashboard - Send Remote Command
-    if (req.method === 'POST' && pathname === '/api/admin/command') {
-        let body = '';
-        req.on('data', chunk => { body += chunk.toString(); });
-        req.on('end', () => {
+        // POST /api/admin/settings
+        if (req.method === 'POST' && pathname === '/api/admin/settings') {
             try {
-                const { kioskId, action } = JSON.parse(body || '{}');
-                if (!kioskId || !action) {
-                    res.writeHead(400, { 'Content-Type': 'application/json' });
-                    res.end(JSON.stringify({ success: false, error: 'kioskId and action are required' }));
-                    return;
+                const { adminUsername, newAdminPassword, kioskApiKey } = await readJsonBody(req);
+                if (adminUsername && String(adminUsername).trim()) {
+                    portalConfig.adminUsername = String(adminUsername).trim();
                 }
-
-                if (kioskId === 'ALL') {
-                    for (const [id, data] of kiosks.entries()) {
-                        data.queuedCommand = action;
-                    }
-                } else {
-                    const kiosk = kiosks.get(kioskId);
-                    if (kiosk) {
-                        kiosk.queuedCommand = action;
-                    }
+                if (newAdminPassword && String(newAdminPassword).length >= 4) {
+                    portalConfig.adminPasswordHash = hashPassword(String(newAdminPassword));
                 }
-
-                res.writeHead(200, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: true, message: `Command '${action}' queued successfully` }));
+                if (kioskApiKey && String(kioskApiKey).trim()) {
+                    portalConfig.kioskApiKey = String(kioskApiKey).trim();
+                }
+                savePortalConfig(portalConfig);
+                logEvent('system', 'Portal', 'Portal security settings updated.');
+                return sendJson(res, 200, { success: true, message: 'Portal settings saved.' });
             } catch (err) {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: err.message }));
+                return sendJson(res, 400, { success: false, error: err.message });
             }
-        });
-        return;
+        }
+
+        return sendJson(res, 404, { success: false, error: 'Unknown admin API endpoint' });
     }
 
-    // API: Admin Dashboard - Push Remote Config Update
-    if (req.method === 'POST' && pathname === '/api/admin/config') {
-        let body = '';
-        req.on('data', chunk => { body += chunk.toString(); });
-        req.on('end', () => {
-            try {
-                const { kioskId, configUpdate } = JSON.parse(body || '{}');
-                if (!kioskId || !configUpdate) {
-                    res.writeHead(400, { 'Content-Type': 'application/json' });
-                    res.end(JSON.stringify({ success: false, error: 'kioskId and configUpdate are required' }));
-                    return;
-                }
-
-                if (kioskId === 'ALL') {
-                    for (const [id, data] of kiosks.entries()) {
-                        data.queuedConfig = { ...data.queuedConfig, ...configUpdate };
-                    }
-                } else {
-                    const kiosk = kiosks.get(kioskId);
-                    if (kiosk) {
-                        kiosk.queuedConfig = { ...kiosk.queuedConfig, ...configUpdate };
-                    }
-                }
-
-                res.writeHead(200, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: true, message: 'Config update queued successfully' }));
-            } catch (err) {
-                res.writeHead(400, { 'Content-Type': 'application/json' });
-                res.end(JSON.stringify({ success: false, error: err.message }));
-            }
-        });
-        return;
-    }
-
-    // Serve Admin Web Dashboard Page
-    if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
-        const html = getDashboardHtml();
-        res.writeHead(200, { 'Content-Type': 'text/html' });
-        res.end(html);
-        return;
+    // ---------- Static Frontend Files ----------
+    let staticPath = pathname === '/' ? '/index.html' : pathname;
+    staticPath = path.normalize(staticPath).replace(/^(\.\.[/\\])+/, '');
+    const fullPath = path.join(PUBLIC_DIR, staticPath);
+    if (fullPath.startsWith(PUBLIC_DIR) && fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
+        return serveStaticFile(res, fullPath);
     }
 
     res.writeHead(404, { 'Content-Type': 'text/plain' });
     res.end('404 Not Found');
 });
 
-function getDashboardHtml() {
-    return `<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>KioskBiz - Admin Monitoring Portal</title>
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
-    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.1/font/bootstrap-icons.css">
-    <style>
-        body { background-color: #0f172a; color: #f8fafc; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; }
-        .navbar { background-color: #1e293b; border-bottom: 1px solid #334155; }
-        .card { background-color: #1e293b; border: 1px solid #334155; border-radius: 12px; color: #f8fafc; }
-        .table { color: #f8fafc; }
-        .table-dark { background-color: #1e293b; }
-        .badge-online { background-color: #10b981; color: white; }
-        .badge-offline { background-color: #ef4444; color: white; }
-        .btn-action { margin-right: 4px; margin-bottom: 4px; }
-        .stat-card { border-left: 4px solid #3b82f6; }
-        .stat-card-online { border-left: 4px solid #10b981; }
-    </style>
-</head>
-<body>
-    <nav class="navbar navbar-expand-lg navbar-dark mb-4 py-3">
-        <div class="container-fluid px-4">
-            <a class="navbar-brand d-flex align-items-center gap-2 fw-bold fs-4" href="#">
-                <i class="bi bi-display text-primary"></i> KioskBiz Admin Monitoring Portal
-            </a>
-            <span class="navbar-text text-light opacity-75">
-                <i class="bi bi-broadcast text-success me-1"></i> Live Kiosk Telemetry Server
-            </span>
-        </div>
-    </nav>
-
-    <div class="container-fluid px-4">
-        <!-- Stats Bar -->
-        <div class="row g-3 mb-4">
-            <div class="col-md-4">
-                <div class="card p-3 stat-card">
-                    <div class="text-secondary small fw-semibold text-uppercase">Total Connected Kiosks</div>
-                    <div class="fs-2 fw-bold mt-1" id="totalKiosksCount">0</div>
-                </div>
-            </div>
-            <div class="col-md-4">
-                <div class="card p-3 stat-card-online">
-                    <div class="text-secondary small fw-semibold text-uppercase">Active / Online Now</div>
-                    <div class="fs-2 fw-bold mt-1 text-success" id="onlineKiosksCount">0</div>
-                </div>
-            </div>
-            <div class="col-md-4">
-                <div class="card p-3">
-                    <div class="text-secondary small fw-semibold text-uppercase">Global Bulk Actions</div>
-                    <div class="mt-2">
-                        <button class="btn btn-sm btn-outline-warning" onclick="sendGlobalCommand('reset_session')">
-                            <i class="bi bi-arrow-counterclockwise"></i> Reset All Sessions
-                        </button>
-                        <button class="btn btn-sm btn-outline-danger ms-1" onclick="sendGlobalCommand('restart_app')">
-                            <i class="bi bi-power"></i> Restart All Apps
-                        </button>
-                    </div>
-                </div>
-            </div>
-        </div>
-
-        <!-- Main Kiosk List -->
-        <div class="card shadow-sm mb-4">
-            <div class="card-header bg-transparent border-secondary py-3 d-flex justify-content-between align-items-center">
-                <h5 class="mb-0 fw-bold"><i class="bi bi-pc-display me-2 text-info"></i> Active Kiosk Monitors</h5>
-                <button class="btn btn-sm btn-secondary" onclick="fetchKiosks()">
-                    <i class="bi bi-arrow-repeat"></i> Refresh
-                </button>
-            </div>
-            <div class="card-body p-0">
-                <div class="table-responsive">
-                    <table class="table table-hover align-middle mb-0">
-                        <thead class="table-dark">
-                            <tr>
-                                <th>Status</th>
-                                <th>Machine Name</th>
-                                <th>Hotel Name</th>
-                                <th>IP Address</th>
-                                <th>Lockdown</th>
-                                <th>Active Browser URL</th>
-                                <th>Last Heartbeat</th>
-                                <th>Remote Control</th>
-                            </tr>
-                        </thead>
-                        <tbody id="kioskTableBody">
-                            <tr>
-                                <td colspan="8" class="text-center py-4 text-muted">
-                                    <i class="bi bi-arrow-clockwise spinner-border spinner-border-sm me-2"></i> Listening for incoming kiosk heartbeats...
-                                </td>
-                            </tr>
-                        </tbody>
-                    </table>
-                </div>
-            </div>
-        </div>
-
-        <!-- Remote Configuration Modal -->
-        <div class="modal fade" id="configModal" tabindex="-1">
-            <div class="modal-dialog">
-                <div class="modal-content bg-dark text-light border-secondary">
-                    <div class="modal-header border-secondary">
-                        <h5 class="modal-title"><i class="bi bi-sliders me-2"></i> Remote Kiosk Configuration</h5>
-                        <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
-                    </div>
-                    <div class="modal-body">
-                        <input type="hidden" id="targetKioskId">
-                        <div class="mb-3">
-                            <label class="form-label">Hotel Name</label>
-                            <input type="text" class="form-control bg-secondary text-white border-0" id="cfgHotelName">
-                        </div>
-                        <div class="mb-3">
-                            <label class="form-label">Home Page URL</label>
-                            <input type="url" class="form-control bg-secondary text-white border-0" id="cfgHomePageUrl">
-                        </div>
-                        <div class="form-check form-switch mb-3">
-                            <input class="form-check-input" type="checkbox" id="cfgLockdown">
-                            <label class="form-check-label">Enable Full Kiosk Lockdown Mode</label>
-                        </div>
-                    </div>
-                    <div class="modal-footer border-secondary">
-                        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
-                        <button type="button" class="btn btn-primary" onclick="submitConfigUpdate()">Push Config Update</button>
-                    </div>
-                </div>
-            </div>
-        </div>
-    </div>
-
-    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/js/bootstrap.bundle.min.js"></script>
-    <script>
-        let kioskCache = [];
-
-        async function fetchKiosks() {
-            try {
-                const res = await fetch('/api/admin/kiosks');
-                const data = await res.json();
-                kioskCache = data;
-                renderTable(data);
-            } catch (e) {
-                console.error('Error fetching kiosks:', e);
-            }
-        }
-
-        function renderTable(kiosks) {
-            const tbody = document.getElementById('kioskTableBody');
-            document.getElementById('totalKiosksCount').innerText = kiosks.length;
-            const onlineCount = kiosks.filter(k => k.isOnline).length;
-            document.getElementById('onlineKiosksCount').innerText = onlineCount;
-
-            if (kiosks.length === 0) {
-                tbody.innerHTML = \`<tr>
-                    <td colspan="8" class="text-center py-4 text-muted">
-                        <i class="bi bi-info-circle me-1"></i> No kiosks registered yet. Launch KioskBiz on kiosk computers to begin monitoring.
-                    </td>
-                </tr>\`;
-                return;
-            }
-
-            tbody.innerHTML = kiosks.map(k => {
-                const statusBadge = k.isOnline 
-                    ? '<span class="badge badge-online"><i class="bi bi-circle-fill fs-6 me-1"></i> Online</span>'
-                    : '<span class="badge badge-offline"><i class="bi bi-slash-circle me-1"></i> Offline</span>';
-
-                const lockdownBadge = k.lockdownEnabled
-                    ? '<span class="badge bg-warning text-dark"><i class="bi bi-lock-fill"></i> Locked</span>'
-                    : '<span class="badge bg-secondary"><i class="bi bi-unlock"></i> Unlocked</span>';
-
-                const timeAgo = new Date(k.lastSeen).toLocaleTimeString();
-
-                return \`<tr>
-                    <td>\${statusBadge}</td>
-                    <td class="fw-bold">\${escapeHtml(k.machineName)}</td>
-                    <td>\${escapeHtml(k.hotelName)}</td>
-                    <td><code>\${escapeHtml(k.ipAddress)}</code></td>
-                    <td>\${lockdownBadge}</td>
-                    <td style="max-width: 250px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
-                        <a href="\${escapeHtml(k.currentUrl)}" target="_blank" class="text-info text-decoration-none">\${escapeHtml(k.currentUrl || 'N/A')}</a>
-                    </td>
-                    <td class="small text-muted">\${timeAgo}</td>
-                    <td>
-                        <button class="btn btn-sm btn-outline-info btn-action" onclick="openConfigModal('\${k.kioskId}')" title="Configure">
-                            <i class="bi bi-gear-fill"></i>
-                        </button>
-                        <button class="btn btn-sm btn-outline-warning btn-action" onclick="sendCommand('\${k.kioskId}', 'reset_session')" title="Reset Session">
-                            <i class="bi bi-arrow-counterclockwise"></i>
-                        </button>
-                        <button class="btn btn-sm btn-outline-danger btn-action" onclick="sendCommand('\${k.kioskId}', 'restart_app')" title="Restart Kiosk App">
-                            <i class="bi bi-power"></i>
-                        </button>
-                        <button class="btn btn-sm btn-outline-danger btn-action" onclick="sendCommand('\${k.kioskId}', 'restart_pc')" title="Reboot Computer">
-                            <i class="bi bi-pc"></i>
-                        </button>
-                    </td>
-                </tr>\`;
-            }).join('');
-        }
-
-        async function sendCommand(kioskId, action) {
-            if (!confirm(\`Are you sure you want to send command '\${action}' to this kiosk?\`)) return;
-            try {
-                const res = await fetch('/api/admin/command', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ kioskId, action })
-                });
-                const result = await res.json();
-                alert(result.message || 'Command sent');
-            } catch (err) {
-                alert('Error sending command: ' + err.message);
-            }
-        }
-
-        async function sendGlobalCommand(action) {
-            if (!confirm(\`Are you sure you want to send '\${action}' to ALL connected kiosks?\`)) return;
-            sendCommand('ALL', action);
-        }
-
-        function openConfigModal(kioskId) {
-            const kiosk = kioskCache.find(k => k.kioskId === kioskId);
-            if (!kiosk) return;
-
-            document.getElementById('targetKioskId').value = kioskId;
-            document.getElementById('cfgHotelName').value = kiosk.hotelName || '';
-            document.getElementById('cfgHomePageUrl').value = kiosk.currentUrl || 'https://www.google.com';
-            document.getElementById('cfgLockdown').checked = !!kiosk.lockdownEnabled;
-
-            const modal = new bootstrap.Modal(document.getElementById('configModal'));
-            modal.show();
-        }
-
-        async function submitConfigUpdate() {
-            const kioskId = document.getElementById('targetKioskId').value;
-            const configUpdate = {
-                hotelName: document.getElementById('cfgHotelName').value,
-                homePageUrl: document.getElementById('cfgHomePageUrl').value,
-                lockdownModeEnabled: document.getElementById('cfgLockdown').checked
-            };
-
-            try {
-                const res = await fetch('/api/admin/config', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ kioskId, configUpdate })
-                });
-                const result = await res.json();
-                alert(result.message || 'Config update queued');
-                bootstrap.Modal.getInstance(document.getElementById('configModal')).hide();
-            } catch (err) {
-                alert('Error pushing config: ' + err.message);
-            }
-        }
-
-        function escapeHtml(str) {
-            return (str || '').toString().replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-        }
-
-        // Auto refresh every 5 seconds
-        fetchKiosks();
-        setInterval(fetchKiosks, 5000);
-    </script>
-</body>
-</html>`;
-}
-
-server.listen(PORT, () => {
-    console.log(`====================================================`);
-    console.log(` KioskBiz Admin Monitoring Portal is RUNNING!`);
-    console.log(` Local Dashboard URL : http://localhost:${PORT}`);
-    console.log(` Network Access URL  : http://<YOUR_IP_ADDRESS>:${PORT}`);
-    console.log(` Kiosk Heartbeat API : http://localhost:${PORT}/api/kiosk/heartbeat`);
-    console.log(`====================================================`);
+server.listen(PORT, HOST, () => {
+    console.log('==============================================================');
+    console.log(' KioskBiz Fleet Monitoring Portal v2.0 is RUNNING!');
+    console.log(` Local URL          : http://localhost:${PORT}`);
+    console.log(` Network URL        : http://<THIS_SERVER_IP>:${PORT}`);
+    console.log(` Default Admin User : ${portalConfig.adminUsername}`);
+    console.log(` Kiosk API Key      : ${portalConfig.kioskApiKey}`);
+    console.log('==============================================================');
 });

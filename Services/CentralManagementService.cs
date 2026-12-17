@@ -1,11 +1,15 @@
 using System;
-using System.Diagnostics;
-using System.Net.Http;
-using System.Net.Http.Json;
-using System.Text.Json;
-using System.Threading.Tasks;
-using System.Windows.Threading;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Net.Sockets;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
 using KioskBiz.Models;
 
 namespace KioskBiz.Services
@@ -13,12 +17,22 @@ namespace KioskBiz.Services
     public class HeartbeatPayload
     {
         public string kioskId { get; set; } = string.Empty;
+        public string kioskName { get; set; } = string.Empty;
         public string machineName { get; set; } = Environment.MachineName;
         public string hotelName { get; set; } = string.Empty;
-        public string ipAddress { get; set; } = "127.0.0.1";
+        public string loggedInUser { get; set; } = Environment.UserName;
+        public string localIp { get; set; } = string.Empty;
         public bool lockdownEnabled { get; set; }
+        public bool screenSaverActive { get; set; }
+        public bool allowRemoteLiveView { get; set; } = true;
+        public string activeTab { get; set; } = "Web Browser";
         public string currentUrl { get; set; } = string.Empty;
-        public string version { get; set; } = "1.0.0";
+        public string homePageUrl { get; set; } = string.Empty;
+        public int idleTimeoutSeconds { get; set; } = 240;
+        public bool enableScreenSaver { get; set; } = true;
+        public int uptimeMinutes { get; set; }
+        public int memoryUsageMb { get; set; }
+        public string version { get; set; } = "2.0.0";
     }
 
     public class ServerResponse
@@ -26,25 +40,43 @@ namespace KioskBiz.Services
         public bool success { get; set; }
         public JsonElement? command { get; set; }
         public JsonElement? configUpdate { get; set; }
+        public bool liveViewRequested { get; set; }
+        public bool thumbnailRequested { get; set; }
     }
 
     public class CentralManagementService : IDisposable
     {
-        private static readonly HttpClient HttpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
-        private readonly System.Timers.Timer _timer;
+        private static readonly HttpClient HttpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(8) };
+        private readonly System.Timers.Timer _heartbeatTimer;
+        private readonly System.Timers.Timer _liveViewTimer;
         private AppSettings _settings;
         private string _currentActiveUrl = string.Empty;
+        private string _activeTab = "Web Browser";
+        private bool _isScreenSaverActive = false;
+        private DateTime _liveViewActiveUntilUtc = DateTime.MinValue;
+        private int _heartbeatInFlight = 0;
+        private int _screenUploadInFlight = 0;
+
+        public string LastConnectionStatus { get; private set; } = "Not connected yet";
+        public DateTime? LastSuccessfulSyncUtc { get; private set; }
 
         public event EventHandler<string>? RemoteCommandReceived;
+        public event EventHandler<string>? RemoteNavigateRequested;
         public event EventHandler<AppSettings>? RemoteConfigReceived;
 
         public CentralManagementService(AppSettings settings)
         {
             _settings = settings ?? new AppSettings();
 
-            _timer = new System.Timers.Timer(10000);
-            _timer.Elapsed += async (s, e) => await SendHeartbeatAsync();
-            _timer.AutoReset = true;
+            // Heartbeat every 4 seconds for responsive monitoring & remote control
+            _heartbeatTimer = new System.Timers.Timer(4000);
+            _heartbeatTimer.Elapsed += async (s, e) => await SendHeartbeatAsync();
+            _heartbeatTimer.AutoReset = true;
+
+            // Live view capture timer (1 FPS while an admin is actively viewing this kiosk)
+            _liveViewTimer = new System.Timers.Timer(1000);
+            _liveViewTimer.Elapsed += async (s, e) => await LiveViewTickAsync();
+            _liveViewTimer.AutoReset = true;
         }
 
         public void Start(AppSettings settings)
@@ -52,12 +84,14 @@ namespace KioskBiz.Services
             _settings = settings ?? new AppSettings();
             if (_settings.CentralSyncEnabled && !string.IsNullOrWhiteSpace(_settings.CentralServerUrl))
             {
-                _timer.Start();
+                _heartbeatTimer.Start();
                 Task.Run(async () => await SendHeartbeatAsync());
             }
             else
             {
-                _timer.Stop();
+                _heartbeatTimer.Stop();
+                _liveViewTimer.Stop();
+                LastConnectionStatus = "Sync disabled";
             }
         }
 
@@ -66,45 +100,181 @@ namespace KioskBiz.Services
             _currentActiveUrl = url ?? string.Empty;
         }
 
+        public void UpdateKioskState(string activeTab, bool isScreenSaverActive)
+        {
+            if (!string.IsNullOrWhiteSpace(activeTab))
+            {
+                _activeTab = activeTab;
+            }
+            _isScreenSaverActive = isScreenSaverActive;
+        }
+
+        public static string NormalizeServerUrl(string rawUrl)
+        {
+            string url = (rawUrl ?? string.Empty).Trim().TrimEnd('/');
+            if (string.IsNullOrWhiteSpace(url)) return string.Empty;
+            if (!url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
+                !url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            {
+                url = "http://" + url;
+            }
+            return url;
+        }
+
+        public static async Task<(bool Success, string Message)> TestConnectionAsync(string rawServerUrl, string apiKey)
+        {
+            string serverUrl = NormalizeServerUrl(rawServerUrl);
+            if (string.IsNullOrWhiteSpace(serverUrl))
+            {
+                return (false, "Please enter a Portal Server URL first (e.g. http://localhost:5050 or https://kiosk.yourhotel.com).");
+            }
+
+            try
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Get, $"{serverUrl}/api/kiosk/ping");
+                if (!string.IsNullOrWhiteSpace(apiKey))
+                {
+                    req.Headers.Add("X-Kiosk-Key", apiKey.Trim());
+                }
+
+                using var res = await HttpClient.SendAsync(req);
+                if (res.IsSuccessStatusCode)
+                {
+                    return (true, $"Successfully connected to KioskBiz Monitoring Portal!\nServer: {serverUrl}");
+                }
+                if (res.StatusCode == HttpStatusCode.Unauthorized || res.StatusCode == HttpStatusCode.Forbidden)
+                {
+                    return (false, "Server reached, but the Portal Connection Key was rejected (401 Unauthorized).\nPlease verify the Connection Key matches the portal.");
+                }
+                return (false, $"Portal returned HTTP {(int)res.StatusCode} ({res.ReasonPhrase}).");
+            }
+            catch (Exception ex)
+            {
+                return (false, $"Could not reach portal at {serverUrl}:\n{ex.Message}");
+            }
+        }
+
+        private static string GetLocalIPv4()
+        {
+            try
+            {
+                var host = Dns.GetHostEntry(Dns.GetHostName());
+                var ip = host.AddressList.FirstOrDefault(a =>
+                    a.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(a));
+                return ip?.ToString() ?? "127.0.0.1";
+            }
+            catch
+            {
+                return "127.0.0.1";
+            }
+        }
+
         private async Task SendHeartbeatAsync()
         {
             if (!_settings.CentralSyncEnabled || string.IsNullOrWhiteSpace(_settings.CentralServerUrl))
                 return;
 
+            if (Interlocked.CompareExchange(ref _heartbeatInFlight, 1, 0) != 0)
+                return;
+
             try
             {
-                string serverUrl = _settings.CentralServerUrl.TrimEnd('/').Replace("localhost", "127.0.0.1");
+                string serverUrl = NormalizeServerUrl(_settings.CentralServerUrl);
                 string endpoint = $"{serverUrl}/api/kiosk/heartbeat";
+
+                int memoryMb = 0;
+                try
+                {
+                    using var proc = Process.GetCurrentProcess();
+                    memoryMb = (int)(proc.WorkingSet64 / (1024 * 1024));
+                }
+                catch { }
 
                 var payload = new HeartbeatPayload
                 {
                     kioskId = _settings.KioskId,
+                    kioskName = string.IsNullOrWhiteSpace(_settings.KioskDisplayName)
+                        ? Environment.MachineName
+                        : _settings.KioskDisplayName,
                     machineName = Environment.MachineName,
                     hotelName = _settings.HotelName,
+                    loggedInUser = Environment.UserName,
+                    localIp = GetLocalIPv4(),
                     lockdownEnabled = _settings.LockdownModeEnabled,
+                    screenSaverActive = _isScreenSaverActive,
+                    allowRemoteLiveView = _settings.AllowRemoteLiveView,
+                    activeTab = _activeTab,
                     currentUrl = _currentActiveUrl,
-                    version = "1.0.0"
+                    homePageUrl = _settings.HomePageUrl,
+                    idleTimeoutSeconds = _settings.IdleTimeoutSeconds,
+                    enableScreenSaver = _settings.EnableScreenSaver,
+                    uptimeMinutes = (int)(Environment.TickCount64 / 60000),
+                    memoryUsageMb = memoryMb,
+                    version = "2.0.0"
                 };
 
-                var response = await HttpClient.PostAsJsonAsync(endpoint, payload);
+                using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
+                {
+                    Content = JsonContent.Create(payload)
+                };
+                if (!string.IsNullOrWhiteSpace(_settings.CentralApiKey))
+                {
+                    request.Headers.Add("X-Kiosk-Key", _settings.CentralApiKey.Trim());
+                }
+
+                using var response = await HttpClient.SendAsync(request);
                 if (response.IsSuccessStatusCode)
                 {
+                    LastSuccessfulSyncUtc = DateTime.UtcNow;
+                    LastConnectionStatus = "Connected";
+
                     var result = await response.Content.ReadFromJsonAsync<ServerResponse>();
                     if (result != null)
                     {
                         ProcessServerResponse(result);
                     }
                 }
+                else if (response.StatusCode == HttpStatusCode.Unauthorized)
+                {
+                    LastConnectionStatus = "Invalid Connection Key";
+                }
+                else
+                {
+                    LastConnectionStatus = $"HTTP {(int)response.StatusCode}";
+                }
             }
             catch (Exception ex)
             {
+                LastConnectionStatus = "Offline";
                 Debug.WriteLine($"[CentralManagementService] Sync error: {ex.Message}");
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _heartbeatInFlight, 0);
             }
         }
 
         private void ProcessServerResponse(ServerResponse response)
         {
-            // Process Remote Command
+            // 1. Live View / Thumbnail Screen Capture Control
+            if (_settings.AllowRemoteLiveView)
+            {
+                if (response.liveViewRequested)
+                {
+                    _liveViewActiveUntilUtc = DateTime.UtcNow.AddSeconds(12);
+                    if (!_liveViewTimer.Enabled)
+                    {
+                        _liveViewTimer.Start();
+                        Task.Run(async () => await UploadScreenFrameAsync(maxWidth: 1280, quality: 62, mode: "live"));
+                    }
+                }
+                else if (response.thumbnailRequested && DateTime.UtcNow > _liveViewActiveUntilUtc)
+                {
+                    Task.Run(async () => await UploadScreenFrameAsync(maxWidth: 480, quality: 45, mode: "thumb"));
+                }
+            }
+
+            // 2. Process Remote Command
             if (response.command.HasValue && response.command.Value.ValueKind == JsonValueKind.Object)
             {
                 if (response.command.Value.TryGetProperty("action", out var actionProp))
@@ -112,12 +282,21 @@ namespace KioskBiz.Services
                     string action = actionProp.GetString() ?? string.Empty;
                     if (!string.IsNullOrWhiteSpace(action))
                     {
-                        RemoteCommandReceived?.Invoke(this, action);
+                        if (action.Equals("navigate", StringComparison.OrdinalIgnoreCase) &&
+                            response.command.Value.TryGetProperty("value", out var urlProp) &&
+                            !string.IsNullOrWhiteSpace(urlProp.GetString()))
+                        {
+                            RemoteNavigateRequested?.Invoke(this, urlProp.GetString()!);
+                        }
+                        else
+                        {
+                            RemoteCommandReceived?.Invoke(this, action);
+                        }
                     }
                 }
             }
 
-            // Process Remote Config Push
+            // 3. Process Remote Config Push
             if (response.configUpdate.HasValue && response.configUpdate.Value.ValueKind == JsonValueKind.Object)
             {
                 try
@@ -125,21 +304,42 @@ namespace KioskBiz.Services
                     var updateObj = response.configUpdate.Value;
                     bool updated = false;
 
+                    if (updateObj.TryGetProperty("kioskDisplayName", out var kn) && !string.IsNullOrWhiteSpace(kn.GetString()))
+                    {
+                        _settings.KioskDisplayName = kn.GetString()!.Trim();
+                        updated = true;
+                    }
+
                     if (updateObj.TryGetProperty("hotelName", out var hn) && !string.IsNullOrWhiteSpace(hn.GetString()))
                     {
-                        _settings.HotelName = hn.GetString()!;
+                        _settings.HotelName = hn.GetString()!.Trim();
                         updated = true;
                     }
 
                     if (updateObj.TryGetProperty("homePageUrl", out var hp) && !string.IsNullOrWhiteSpace(hp.GetString()))
                     {
-                        _settings.HomePageUrl = hp.GetString()!;
+                        _settings.HomePageUrl = hp.GetString()!.Trim();
                         updated = true;
                     }
 
-                    if (updateObj.TryGetProperty("lockdownModeEnabled", out var lm))
+                    if (updateObj.TryGetProperty("lockdownModeEnabled", out var lm) &&
+                        (lm.ValueKind == JsonValueKind.True || lm.ValueKind == JsonValueKind.False))
                     {
                         _settings.LockdownModeEnabled = lm.GetBoolean();
+                        updated = true;
+                    }
+
+                    if (updateObj.TryGetProperty("enableScreenSaver", out var ess) &&
+                        (ess.ValueKind == JsonValueKind.True || ess.ValueKind == JsonValueKind.False))
+                    {
+                        _settings.EnableScreenSaver = ess.GetBoolean();
+                        updated = true;
+                    }
+
+                    if (updateObj.TryGetProperty("idleTimeoutSeconds", out var its) && its.TryGetInt32(out int sec) && sec >= 15)
+                    {
+                        _settings.IdleTimeoutSeconds = sec;
+                        _settings.IdleTimeoutMinutes = (int)Math.Ceiling(sec / 60.0);
                         updated = true;
                     }
 
@@ -193,9 +393,67 @@ namespace KioskBiz.Services
             }
         }
 
+        private async Task LiveViewTickAsync()
+        {
+            if (!_settings.AllowRemoteLiveView || !_settings.CentralSyncEnabled || DateTime.UtcNow > _liveViewActiveUntilUtc)
+            {
+                _liveViewTimer.Stop();
+                return;
+            }
+
+            await UploadScreenFrameAsync(maxWidth: 1280, quality: 62, mode: "live");
+        }
+
+        private async Task UploadScreenFrameAsync(int maxWidth, int quality, string mode)
+        {
+            if (!_settings.AllowRemoteLiveView || string.IsNullOrWhiteSpace(_settings.CentralServerUrl))
+                return;
+
+            if (Interlocked.CompareExchange(ref _screenUploadInFlight, 1, 0) != 0)
+                return;
+
+            try
+            {
+                byte[]? jpegBytes = ScreenCaptureHelper.CaptureScreenJpeg(maxWidth, quality);
+                if (jpegBytes == null || jpegBytes.Length == 0) return;
+
+                string serverUrl = NormalizeServerUrl(_settings.CentralServerUrl);
+                string endpoint = $"{serverUrl}/api/kiosk/screen?kioskId={Uri.EscapeDataString(_settings.KioskId)}&mode={Uri.EscapeDataString(mode)}";
+
+                using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
+                {
+                    Content = new ByteArrayContent(jpegBytes)
+                };
+                request.Content.Headers.ContentType = new MediaTypeHeaderValue("image/jpeg");
+                if (!string.IsNullOrWhiteSpace(_settings.CentralApiKey))
+                {
+                    request.Headers.Add("X-Kiosk-Key", _settings.CentralApiKey.Trim());
+                }
+
+                using var res = await HttpClient.SendAsync(request);
+                // If server indicates live view is no longer needed (HTTP 204), stop live timer early
+                if (res.StatusCode == HttpStatusCode.NoContent && mode == "live")
+                {
+                    _liveViewActiveUntilUtc = DateTime.MinValue;
+                    _liveViewTimer.Stop();
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"[CentralManagementService] Screen upload error: {ex.Message}");
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _screenUploadInFlight, 0);
+            }
+        }
+
         public void Dispose()
         {
-            _timer.Stop();
+            _heartbeatTimer.Stop();
+            _heartbeatTimer.Dispose();
+            _liveViewTimer.Stop();
+            _liveViewTimer.Dispose();
         }
     }
 }

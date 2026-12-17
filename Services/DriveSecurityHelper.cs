@@ -121,5 +121,39 @@ namespace KioskBiz.Services
             }
             return false;
         }
+
+        public static void SetWindowsNotificationsDisabled(bool disable)
+        {
+            try
+            {
+                // Disable Windows toast notifications & banners for current user (KioskUser)
+                using (RegistryKey? pushKey = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\PushNotifications"))
+                {
+                    pushKey?.SetValue("ToastEnabled", disable ? 0 : 1, RegistryValueKind.DWord);
+                }
+
+                using (RegistryKey? notifKey = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Notifications\Settings"))
+                {
+                    notifKey?.SetValue("NOC_GLOBAL_SETTING_TOASTS_ENABLED", disable ? 0 : 1, RegistryValueKind.DWord);
+                }
+
+                if (disable)
+                {
+                    // Suppress Windows tips, suggestions, and "Finish setting up your device" popups
+                    using (RegistryKey? cdmKey = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"))
+                    {
+                        cdmKey?.SetValue("SubscribedContent-338389Enabled", 0, RegistryValueKind.DWord);
+                        cdmKey?.SetValue("SubscribedContent-310093Enabled", 0, RegistryValueKind.DWord);
+                        cdmKey?.SetValue("SoftLandingEnabled", 0, RegistryValueKind.DWord);
+                    }
+
+                    using (RegistryKey? scoobeKey = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement"))
+                    {
+                        scoobeKey?.SetValue("ScoobeSystemSettingEnabled", 0, RegistryValueKind.DWord);
+                    }
+                }
+            }
+            catch { }
+        }
     }
 }

@@ -28,8 +28,11 @@ namespace KioskBiz.Models
     {
         public string AdminPassword { get; set; } = "admin123";
         public string KioskId { get; set; } = Guid.NewGuid().ToString("N");
+        public string KioskDisplayName { get; set; } = Environment.MachineName;
         public string CentralServerUrl { get; set; } = "http://localhost:5050";
+        public string CentralApiKey { get; set; } = "kioskbiz-secret-2026";
         public bool CentralSyncEnabled { get; set; } = true;
+        public bool AllowRemoteLiveView { get; set; } = true;
         public string HotelName { get; set; } = "Holiday Inn & Suites Mississauga West - Meadowvale";
         public string LogoImagePath { get; set; } = "Assets/hotel_logo.png";
         public bool LockdownModeEnabled { get; set; } = false; // Dev mode defaults to false so it won't trap keys on dev machine
@@ -38,7 +41,7 @@ namespace KioskBiz.Models
         public bool BlockDriveAccess { get; set; } = true;
         public string DesignatedPrinterName { get; set; } = string.Empty;
         public bool ShowPrintDialog { get; set; } = true;
-        public string HomePageUrl { get; set; } = "https://www.google.com";
+        public string HomePageUrl { get; set; } = "https://www.google.ca";
         public bool FilterEnabled { get; set; } = true;
         public bool BlockAdultContent { get; set; } = true;
         public List<string> BlockedDomains { get; set; } = new List<string>

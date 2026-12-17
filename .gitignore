@@ -19,3 +19,7 @@ node_modules/
 Thumbs.db
 error.log
 scratch/
+
+# Monitoring Portal runtime data & secrets (keep per-server)
+AdminServer/data/
+AdminServer.zip

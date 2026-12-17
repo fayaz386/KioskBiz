@@ -1,0 +1,684 @@
+let kiosksData = [];
+let activeTab = 'dashboard';
+let pollTimer = null;
+
+// Live Modal state
+let liveModalKioskId = null;
+let liveModalPaused = false;
+let liveModalTimer = null;
+let liveModalInFlight = false;
+let liveLastBlobUrl = null;
+
+// Live Wall state
+let wallPaused = false;
+let wallTimer = null;
+let wallInFlight = new Set();
+
+// ---------- Utilities ----------
+
+function escapeHtml(str) {
+    return (str || '').toString()
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+}
+
+let toastTimeout = null;
+function showToast(msg) {
+    const el = document.getElementById('toast');
+    el.textContent = msg;
+    el.classList.remove('hidden');
+    clearTimeout(toastTimeout);
+    toastTimeout = setTimeout(() => el.classList.add('hidden'), 3200);
+}
+
+function formatTimeAgo(isoStr) {
+    if (!isoStr) return 'Never';
+    const diffSec = Math.max(0, Math.floor((Date.now() - Date.parse(isoStr)) / 1000));
+    if (diffSec < 5) return 'Just now';
+    if (diffSec < 60) return `${diffSec}s ago`;
+    if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+    return new Date(isoStr).toLocaleString();
+}
+
+function formatUptime(mins) {
+    if (!mins && mins !== 0) return '—';
+    const h = Math.floor(mins / 60);
+    const m = mins % 60;
+    return h > 0 ? `${h}h ${m}m` : `${m}m`;
+}
+
+async function apiFetch(url, options = {}) {
+    const res = await fetch(url, {
+        credentials: 'same-origin',
+        ...options
+    });
+    if (res.status === 401 && !url.startsWith('/api/auth/')) {
+        showLoginView();
+        throw new Error('Session expired');
+    }
+    return res;
+}
+
+// ---------- Auth Flow ----------
+
+async function checkAuth() {
+    try {
+        const res = await fetch('/api/auth/me', { credentials: 'same-origin' });
+        const data = await res.json();
+        if (data.authenticated) {
+            showAppShell(data.username);
+        } else {
+            showLoginView();
+        }
+    } catch {
+        showLoginView();
+    }
+}
+
+function showLoginView() {
+    stopPolling();
+    closeLiveModal();
+    document.getElementById('appShell').classList.add('hidden');
+    document.getElementById('loginView').classList.remove('hidden');
+}
+
+function showAppShell(username) {
+    document.getElementById('lblAdminUser').textContent = username || 'admin';
+    document.getElementById('loginView').classList.add('hidden');
+    document.getElementById('appShell').classList.remove('hidden');
+    startPolling();
+    fetchKiosks();
+    fetchSettings();
+}
+
+document.getElementById('loginForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById('loginError');
+    errEl.classList.add('hidden');
+
+    const username = document.getElementById('loginUser').value.trim();
+    const password = document.getElementById('loginPass').value;
+
+    try {
+        const res = await fetch('/api/auth/login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
+            body: JSON.stringify({ username, password })
+        });
+        const data = await res.json();
+        if (res.ok && data.success) {
+            document.getElementById('loginPass').value = '';
+            showAppShell(data.username);
+        } else {
+            errEl.textContent = data.error || 'Login failed';
+            errEl.classList.remove('hidden');
+        }
+    } catch (err) {
+        errEl.textContent = 'Cannot reach portal server: ' + err.message;
+        errEl.classList.remove('hidden');
+    }
+});
+
+document.getElementById('btnLogout').addEventListener('click', async () => {
+    await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
+    showLoginView();
+});
+
+// ---------- Navigation Tabs ----------
+
+document.querySelectorAll('.nav-tab').forEach(btn => {
+    btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+});
+
+function switchTab(tab) {
+    activeTab = tab;
+    document.querySelectorAll('.nav-tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+    ['dashboard', 'livewall', 'events', 'setup'].forEach(t => {
+        document.getElementById(`tab-${t}`).classList.toggle('hidden', t !== tab);
+    });
+
+    if (tab === 'livewall') {
+        startLiveWall();
+    } else {
+        stopLiveWall();
+    }
+
+    if (tab === 'events') fetchEvents();
+    if (tab === 'setup') fetchSettings();
+}
+
+// ---------- Polling & Dashboard ----------
+
+function startPolling() {
+    stopPolling();
+    pollTimer = setInterval(fetchKiosks, 3500);
+}
+
+function stopPolling() {
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = null;
+    stopLiveWall();
+}
+
+async function fetchKiosks() {
+    try {
+        const res = await apiFetch('/api/admin/kiosks');
+        kiosksData = await res.json();
+        renderDashboard();
+        if (activeTab === 'livewall') renderLiveWallStructure();
+        if (liveModalKioskId) updateLiveModalTelemetry();
+    } catch (err) {
+        console.error('Error fetching kiosks:', err);
+    }
+}
+
+document.getElementById('txtSearch').addEventListener('input', renderDashboard);
+document.getElementById('selStatus').addEventListener('change', renderDashboard);
+
+function renderDashboard() {
+    const total = kiosksData.length;
+    const onlineList = kiosksData.filter(k => k.isOnline);
+    const onlineCount = onlineList.length;
+    const offlineCount = total - onlineCount;
+    const screensaverCount = onlineList.filter(k => k.screenSaverActive).length;
+    const activeUseCount = onlineCount - screensaverCount;
+
+    document.getElementById('kpiTotal').textContent = total;
+    document.getElementById('kpiOnline').textContent = onlineCount;
+    document.getElementById('kpiOffline').textContent = offlineCount;
+    document.getElementById('kpiState').textContent = `${activeUseCount} / ${screensaverCount}`;
+
+    const q = document.getElementById('txtSearch').value.trim().toLowerCase();
+    const statusFilter = document.getElementById('selStatus').value;
+
+    const filtered = kiosksData.filter(k => {
+        if (statusFilter === 'online' && !k.isOnline) return false;
+        if (statusFilter === 'offline' && k.isOnline) return false;
+        if (q) {
+            const hay = `${k.displayName} ${k.machineName} ${k.hotelName} ${k.ipAddress} ${k.localIp} ${k.currentUrl}`.toLowerCase();
+            if (!hay.includes(q)) return false;
+        }
+        return true;
+    });
+
+    const tbody = document.getElementById('kioskTableBody');
+    if (filtered.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="9" style="text-align:center; padding:36px; color:#94a3b8;">
+            ${total === 0
+                ? 'No kiosks connected yet. Open <strong>Connect Kiosk &amp; Settings</strong> tab to pair your first KioskBiz computer.'
+                : 'No kiosks match your current search/filter.'}
+        </td></tr>`;
+        return;
+    }
+
+    tbody.innerHTML = filtered.map(k => {
+        const statusBadge = !k.isOnline
+            ? '<span class="badge badge-offline">● Offline</span>'
+            : k.screenSaverActive
+                ? '<span class="badge badge-idle">● Screensaver</span>'
+                : '<span class="badge badge-online">● Online</span>';
+
+        const modeBadge = k.lockdownEnabled
+            ? '<span class="badge badge-locked">Locked</span>'
+            : '<span class="badge badge-unlocked">Unlocked</span>';
+
+        const thumbUrl = k.hasScreenFrame
+            ? `/api/admin/kiosks/${encodeURIComponent(k.kioskId)}/screen?t=${encodeURIComponent(k.lastFrameAt || '')}`
+            : '';
+
+        const thumbHtml = k.hasScreenFrame
+            ? `<img src="${thumbUrl}" alt="preview"><div class="thumb-hover">LIVE VIEW</div>`
+            : `<span>No Preview</span><div class="thumb-hover">LIVE VIEW</div>`;
+
+        return `<tr>
+            <td>
+                <div class="thumb-box" onclick="openLiveModal('${escapeHtml(k.kioskId)}')" title="Open Live View">
+                    ${thumbHtml}
+                </div>
+            </td>
+            <td>${statusBadge}</td>
+            <td>
+                <div class="kiosk-name">${escapeHtml(k.displayName)}</div>
+                <div class="kiosk-meta">${escapeHtml(k.machineName)} · v${escapeHtml(k.version || '2.0')}</div>
+            </td>
+            <td>${escapeHtml(k.hotelName)}</td>
+            <td>
+                <div><code>${escapeHtml(k.localIp || k.ipAddress)}</code></div>
+                <div class="kiosk-meta">${escapeHtml(k.loggedInUser || '—')}</div>
+            </td>
+            <td>${modeBadge}</td>
+            <td class="url-cell">
+                <div style="font-size:11px; color:#94a3b8;">${escapeHtml(k.activeTab || 'Web Browser')}</div>
+                ${k.currentUrl
+                    ? `<a href="${escapeHtml(k.currentUrl)}" target="_blank" title="${escapeHtml(k.currentUrl)}">${escapeHtml(k.currentUrl)}</a>`
+                    : '<span style="color:#64748b;">—</span>'}
+            </td>
+            <td style="white-space:nowrap; color:#94a3b8; font-size:12px;">${formatTimeAgo(k.lastSeen)}</td>
+            <td>
+                <div class="actions-cell">
+                    <button class="btn btn-green btn-sm" onclick="openLiveModal('${escapeHtml(k.kioskId)}')" title="Open Real-Time Live View">Live View</button>
+                    <button class="btn btn-primary btn-sm" onclick="openConfigModal('${escapeHtml(k.kioskId)}')" title="Remote Config">Config</button>
+                    <button class="btn btn-amber btn-sm" onclick="sendCommand('${escapeHtml(k.kioskId)}', 'reset_session')" title="Clear Guest Session">Reset</button>
+                    <button class="btn btn-outline btn-sm" onclick="sendCommand('${escapeHtml(k.kioskId)}', 'restart_app')" title="Restart KioskBiz App">Restart</button>
+                    <button class="btn btn-red btn-sm" onclick="sendCommand('${escapeHtml(k.kioskId)}', 'restart_pc')" title="Reboot PC">Reboot</button>
+                    ${!k.isOnline ? `<button class="btn btn-outline btn-sm" onclick="deleteKiosk('${escapeHtml(k.kioskId)}')" title="Remove Offline Kiosk">✕</button>` : ''}
+                </div>
+            </td>
+        </tr>`;
+    }).join('');
+}
+
+// ---------- Multi-Screen Live Wall ----------
+
+document.getElementById('selWallCols').addEventListener('change', (e) => {
+    const grid = document.getElementById('liveWallGrid');
+    grid.className = 'wall-grid' + (e.target.value !== '2' ? ` cols-${e.target.value}` : '');
+});
+
+document.getElementById('btnToggleWallPause').addEventListener('click', () => {
+    wallPaused = !wallPaused;
+    document.getElementById('btnToggleWallPause').textContent = wallPaused ? 'Resume Wall' : 'Pause Wall';
+});
+
+function startLiveWall() {
+    stopLiveWall();
+    renderLiveWallStructure();
+    pingAndRefreshWall();
+    wallTimer = setInterval(pingAndRefreshWall, 1500);
+}
+
+function stopLiveWall() {
+    if (wallTimer) clearInterval(wallTimer);
+    wallTimer = null;
+}
+
+function renderLiveWallStructure() {
+    const grid = document.getElementById('liveWallGrid');
+    if (kiosksData.length === 0) {
+        grid.innerHTML = '<div class="card" style="padding:40px; text-align:center; color:#94a3b8; grid-column:1/-1;">No kiosks registered yet.</div>';
+        return;
+    }
+
+    const existingIds = Array.from(grid.querySelectorAll('[data-wall-id]')).map(el => el.dataset.wallId);
+    const desiredIds = kiosksData.map(k => k.kioskId);
+    const needsRebuild = existingIds.length !== desiredIds.length || existingIds.some((id, idx) => id !== desiredIds[idx]);
+
+    if (needsRebuild) {
+        grid.innerHTML = kiosksData.map(k => `
+            <div class="wall-card ${k.isOnline ? 'online' : ''}" data-wall-id="${escapeHtml(k.kioskId)}">
+                <div class="wall-header">
+                    <div>
+                        <strong style="font-size:14px;">${escapeHtml(k.displayName)}</strong>
+                        <span style="font-size:11px; color:#94a3b8; margin-left:6px;">${escapeHtml(k.hotelName)}</span>
+                    </div>
+                    <span class="wall-status-slot"></span>
+                </div>
+                <div class="wall-screen" onclick="openLiveModal('${escapeHtml(k.kioskId)}')">
+                    <img class="wall-img hidden" alt="live screen">
+                    <div class="wall-placeholder">Waiting for live screen...</div>
+                </div>
+                <div class="wall-footer">
+                    <span class="wall-url" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:65%;">—</span>
+                    <button class="btn btn-primary btn-sm" onclick="openLiveModal('${escapeHtml(k.kioskId)}')">Expand &amp; Control</button>
+                </div>
+            </div>
+        `).join('');
+    }
+
+    // Update statuses & footers without flickering images
+    kiosksData.forEach(k => {
+        const card = grid.querySelector(`[data-wall-id="${CSS.escape(k.kioskId)}"]`);
+        if (!card) return;
+        card.classList.toggle('online', !!k.isOnline);
+        const badgeSlot = card.querySelector('.wall-status-slot');
+        badgeSlot.innerHTML = !k.isOnline
+            ? '<span class="badge badge-offline">● Offline</span>'
+            : k.screenSaverActive
+                ? '<span class="badge badge-idle">● Screensaver</span>'
+                : '<span class="badge badge-online">● LIVE</span>';
+        const urlSlot = card.querySelector('.wall-url');
+        urlSlot.textContent = k.isOnline ? (k.currentUrl || k.activeTab || 'Online') : `Offline · Last seen ${formatTimeAgo(k.lastSeen)}`;
+    });
+}
+
+async function pingAndRefreshWall() {
+    if (wallPaused || activeTab !== 'livewall') return;
+    try {
+        await apiFetch('/api/admin/live-ping', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ kioskId: 'ALL' })
+        });
+    } catch { return; }
+
+    for (const k of kiosksData) {
+        if (!k.isOnline || !k.allowRemoteLiveView) continue;
+        if (wallInFlight.has(k.kioskId)) continue;
+        wallInFlight.add(k.kioskId);
+        refreshWallCardImage(k.kioskId).finally(() => wallInFlight.delete(k.kioskId));
+    }
+}
+
+async function refreshWallCardImage(kioskId) {
+    const card = document.querySelector(`[data-wall-id="${CSS.escape(kioskId)}"]`);
+    if (!card) return;
+    try {
+        const res = await apiFetch(`/api/admin/kiosks/${encodeURIComponent(kioskId)}/screen?live=1&t=${Date.now()}`);
+        if (!res.ok) return;
+        const blob = await res.blob();
+        const blobUrl = URL.createObjectURL(blob);
+        const img = card.querySelector('.wall-img');
+        const placeholder = card.querySelector('.wall-placeholder');
+        if (img.dataset.prevUrl) URL.revokeObjectURL(img.dataset.prevUrl);
+        img.dataset.prevUrl = blobUrl;
+        img.src = blobUrl;
+        img.classList.remove('hidden');
+        placeholder.classList.add('hidden');
+    } catch { }
+}
+
+// ---------- Full Live View Modal ----------
+
+function openLiveModal(kioskId) {
+    liveModalKioskId = kioskId;
+    liveModalPaused = false;
+    document.getElementById('btnLivePause').textContent = 'Pause';
+    document.getElementById('liveModalImg').classList.add('hidden');
+    document.getElementById('liveModalPlaceholder').classList.remove('hidden');
+    document.getElementById('liveFrameMeta').textContent = 'Requesting live stream from kiosk...';
+    document.getElementById('liveModal').classList.remove('hidden');
+
+    updateLiveModalTelemetry();
+    pollLiveModalFrame();
+    clearInterval(liveModalTimer);
+    liveModalTimer = setInterval(pollLiveModalFrame, 1000);
+}
+
+function closeLiveModal() {
+    liveModalKioskId = null;
+    clearInterval(liveModalTimer);
+    liveModalTimer = null;
+    document.getElementById('liveModal').classList.add('hidden');
+    if (liveLastBlobUrl) {
+        URL.revokeObjectURL(liveLastBlobUrl);
+        liveLastBlobUrl = null;
+    }
+}
+
+function toggleLivePause() {
+    liveModalPaused = !liveModalPaused;
+    document.getElementById('btnLivePause').textContent = liveModalPaused ? 'Resume' : 'Pause';
+    document.getElementById('liveModalBadge').innerHTML = liveModalPaused
+        ? 'PAUSED'
+        : '<span class="pulse-dot"></span> LIVE VIEW';
+}
+
+function toggleLiveFullscreen() {
+    const stage = document.getElementById('liveStage');
+    if (!document.fullscreenElement) {
+        stage.requestFullscreen?.();
+    } else {
+        document.exitFullscreen?.();
+    }
+}
+
+function downloadLiveSnapshot() {
+    if (!liveLastBlobUrl) return showToast('No screen frame captured yet.');
+    const k = kiosksData.find(x => x.kioskId === liveModalKioskId);
+    const name = (k?.displayName || 'kiosk').replace(/[^a-z0-9_-]/gi, '_');
+    const a = document.createElement('a');
+    a.href = liveLastBlobUrl;
+    a.download = `${name}_snapshot_${new Date().toISOString().replace(/[:.]/g, '-')}.jpg`;
+    a.click();
+}
+
+function updateLiveModalTelemetry() {
+    const k = kiosksData.find(x => x.kioskId === liveModalKioskId);
+    if (!k) return;
+    document.getElementById('liveModalTitle').textContent = `${k.displayName} (${k.hotelName})`;
+    document.getElementById('lvStatus').innerHTML = !k.isOnline
+        ? '<span style="color:#f87171;">Offline</span>'
+        : k.screenSaverActive
+            ? '<span style="color:#c4b5fd;">Screensaver Active</span>'
+            : '<span style="color:#34d399;">Online · Active</span>';
+    document.getElementById('lvMachine').textContent = k.machineName || '—';
+    document.getElementById('lvHotel').textContent = k.hotelName || '—';
+    document.getElementById('lvUser').textContent = k.loggedInUser || '—';
+    document.getElementById('lvIp').textContent = `${k.localIp || '—'} / ${k.ipAddress || '—'}`;
+    document.getElementById('lvTab').textContent = k.activeTab || 'Web Browser';
+    document.getElementById('lvLockdown').textContent = k.lockdownEnabled ? 'Enabled (Locked)' : 'Disabled';
+    document.getElementById('lvHealth').textContent = `${formatUptime(k.uptimeMinutes)} · ${k.memoryUsageMb || 0} MB`;
+    document.getElementById('liveUrlFooter').textContent = k.currentUrl || '';
+}
+
+async function pollLiveModalFrame() {
+    if (!liveModalKioskId || liveModalPaused || liveModalInFlight) return;
+    liveModalInFlight = true;
+    try {
+        const res = await apiFetch(`/api/admin/kiosks/${encodeURIComponent(liveModalKioskId)}/screen?live=1&t=${Date.now()}`);
+        if (res.ok) {
+            const updatedAt = parseInt(res.headers.get('X-Frame-Updated-At') || '0', 10);
+            const blob = await res.blob();
+            const blobUrl = URL.createObjectURL(blob);
+            const img = document.getElementById('liveModalImg');
+            img.src = blobUrl;
+            img.classList.remove('hidden');
+            document.getElementById('liveModalPlaceholder').classList.add('hidden');
+            if (liveLastBlobUrl) URL.revokeObjectURL(liveLastBlobUrl);
+            liveLastBlobUrl = blobUrl;
+
+            const ageSec = updatedAt ? Math.max(0, Math.round((Date.now() - updatedAt) / 1000)) : 0;
+            const kb = Math.round(blob.size / 1024);
+            document.getElementById('liveFrameMeta').textContent = `Updated ${ageSec}s ago · ${kb} KB JPEG · ~1 FPS`;
+        } else {
+            const k = kiosksData.find(x => x.kioskId === liveModalKioskId);
+            if (k && !k.isOnline) {
+                document.getElementById('liveFrameMeta').textContent = 'Kiosk is offline — waiting for reconnection...';
+            } else if (k && !k.allowRemoteLiveView) {
+                document.getElementById('liveFrameMeta').textContent = 'Live View is disabled on this kiosk in Admin Settings.';
+            }
+        }
+    } catch { }
+    finally {
+        liveModalInFlight = false;
+    }
+}
+
+function sendLiveCommand(action) {
+    if (!liveModalKioskId) return;
+    sendCommand(liveModalKioskId, action);
+}
+
+function sendLiveNavigate() {
+    if (!liveModalKioskId) return;
+    const url = document.getElementById('txtRemoteNavUrl').value.trim();
+    if (!url) return showToast('Enter a URL first.');
+    sendCommand(liveModalKioskId, 'navigate', url, true);
+    document.getElementById('txtRemoteNavUrl').value = '';
+}
+
+function openConfigForLiveKiosk() {
+    if (!liveModalKioskId) return;
+    openConfigModal(liveModalKioskId);
+}
+
+// ---------- Remote Commands & Config ----------
+
+async function sendCommand(kioskId, action, value = null, skipConfirm = false) {
+    const labels = {
+        reset_session: 'Reset Guest Session',
+        show_screensaver: 'Activate Screensaver',
+        restart_app: 'Restart KioskBiz App',
+        restart_pc: 'Reboot Computer',
+        navigate: `Navigate to ${value}`
+    };
+    const label = labels[action] || action;
+    if (!skipConfirm && !confirm(`Send "${label}" to ${kioskId === 'ALL' ? 'ALL kiosks' : 'this kiosk'}?`)) {
+        return;
+    }
+
+    try {
+        const res = await apiFetch('/api/admin/command', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ kioskId, action, value })
+        });
+        const data = await res.json();
+        showToast(data.message || 'Command queued.');
+    } catch (err) {
+        showToast('Command failed: ' + err.message);
+    }
+}
+
+function sendGlobalCommand(action) {
+    sendCommand('ALL', action);
+}
+
+async function deleteKiosk(kioskId) {
+    if (!confirm('Remove this offline kiosk from the monitoring list?')) return;
+    try {
+        await apiFetch(`/api/admin/kiosks/${encodeURIComponent(kioskId)}`, { method: 'DELETE' });
+        showToast('Kiosk removed.');
+        fetchKiosks();
+    } catch (err) {
+        showToast('Failed to remove kiosk: ' + err.message);
+    }
+}
+
+function openConfigModal(kioskId) {
+    const k = kiosksData.find(x => x.kioskId === kioskId);
+    if (!k) return;
+    document.getElementById('cfgKioskId').value = kioskId;
+    document.getElementById('cfgModalTitle').textContent = `Configure: ${k.displayName}`;
+    document.getElementById('cfgDisplayName').value = k.displayName || '';
+    document.getElementById('cfgHotelName').value = k.hotelName || '';
+    document.getElementById('cfgHomePageUrl').value = k.homePageUrl || 'https://www.google.ca';
+    document.getElementById('cfgIdleTimeout').value = k.idleTimeoutSeconds || 240;
+    document.getElementById('cfgEnableScreensaver').checked = k.enableScreenSaver !== false;
+    document.getElementById('cfgLockdown').checked = !!k.lockdownEnabled;
+    document.getElementById('configModal').classList.remove('hidden');
+}
+
+function closeConfigModal() {
+    document.getElementById('configModal').classList.add('hidden');
+}
+
+async function submitConfigUpdate() {
+    const kioskId = document.getElementById('cfgKioskId').value;
+    const configUpdate = {
+        kioskDisplayName: document.getElementById('cfgDisplayName').value.trim(),
+        hotelName: document.getElementById('cfgHotelName').value.trim(),
+        homePageUrl: document.getElementById('cfgHomePageUrl').value.trim(),
+        idleTimeoutSeconds: parseInt(document.getElementById('cfgIdleTimeout').value, 10) || 240,
+        enableScreenSaver: document.getElementById('cfgEnableScreensaver').checked,
+        lockdownModeEnabled: document.getElementById('cfgLockdown').checked
+    };
+
+    try {
+        const res = await apiFetch('/api/admin/config', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ kioskId, configUpdate })
+        });
+        const data = await res.json();
+        closeConfigModal();
+        showToast(data.message || 'Configuration queued.');
+        fetchKiosks();
+    } catch (err) {
+        showToast('Error pushing config: ' + err.message);
+    }
+}
+
+// ---------- Activity Events ----------
+
+async function fetchEvents() {
+    try {
+        const res = await apiFetch('/api/admin/events');
+        const list = await res.json();
+        const tbody = document.getElementById('eventsTableBody');
+        if (!list.length) {
+            tbody.innerHTML = '<tr><td colspan="4" style="text-align:center; padding:24px; color:#94a3b8;">No events recorded yet.</td></tr>';
+            return;
+        }
+        tbody.innerHTML = list.map(ev => {
+            const cls = ev.type === 'online' ? 'badge-online'
+                : ev.type === 'offline' ? 'badge-offline'
+                : ev.type === 'command' ? 'badge-locked'
+                : 'badge-idle';
+            return `<tr>
+                <td style="white-space:nowrap; color:#94a3b8;">${new Date(ev.timestamp).toLocaleString()}</td>
+                <td><span class="badge ${cls}">${escapeHtml(ev.type.toUpperCase())}</span></td>
+                <td><strong>${escapeHtml(ev.kioskName)}</strong></td>
+                <td>${escapeHtml(ev.message)}</td>
+            </tr>`;
+        }).join('');
+    } catch { }
+}
+
+// ---------- Portal Setup & Settings ----------
+
+async function fetchSettings() {
+    try {
+        const res = await apiFetch('/api/admin/settings');
+        const data = await res.json();
+        document.getElementById('txtPortalUrlReadonly').value = window.location.origin;
+        document.getElementById('txtApiKeyReadonly').value = data.kioskApiKey || '';
+        document.getElementById('setAdminUser').value = data.adminUsername || 'admin';
+        document.getElementById('setApiKey').value = data.kioskApiKey || '';
+    } catch { }
+}
+
+function copyField(id) {
+    const input = document.getElementById(id);
+    navigator.clipboard?.writeText(input.value).then(() => showToast('Copied to clipboard!')).catch(() => {
+        input.select();
+        document.execCommand('copy');
+        showToast('Copied to clipboard!');
+    });
+}
+
+function generateRandomKey() {
+    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+    let out = 'kb-';
+    for (let i = 0; i < 24; i++) out += chars[Math.floor(Math.random() * chars.length)];
+    document.getElementById('setApiKey').value = out;
+}
+
+document.getElementById('portalSettingsForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fb = document.getElementById('settingsFeedback');
+    fb.className = 'hidden';
+
+    const payload = {
+        adminUsername: document.getElementById('setAdminUser').value.trim(),
+        newAdminPassword: document.getElementById('setAdminPass').value,
+        kioskApiKey: document.getElementById('setApiKey').value.trim()
+    };
+
+    try {
+        const res = await apiFetch('/api/admin/settings', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        if (res.ok && data.success) {
+            document.getElementById('setAdminPass').value = '';
+            fb.className = 'alert-success';
+            fb.textContent = 'Portal settings saved!';
+            fetchSettings();
+        } else {
+            fb.className = 'alert-error';
+            fb.textContent = data.error || 'Could not save settings.';
+        }
+    } catch (err) {
+        fb.className = 'alert-error';
+        fb.textContent = err.message;
+    }
+});
+
+// Boot
+checkAuth();

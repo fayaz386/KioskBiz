@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -16,6 +17,7 @@ namespace KioskBiz.Controls
         private bool _isInitialized = false;
 
         public event EventHandler? ResetSessionRequested;
+        public event EventHandler<string>? CurrentUrlChanged;
 
         public BrowserControl()
         {
@@ -40,15 +42,43 @@ namespace KioskBiz.Controls
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "KioskBiz", "WebView2Data");
 
-                var environment = await CoreWebView2Environment.CreateAsync(null, userDataFolder);
+                var envOptions = new CoreWebView2EnvironmentOptions(
+                    "--disable-notifications --disable-infobars --no-first-run --no-default-browser-check");
+                var environment = await CoreWebView2Environment.CreateAsync(null, userDataFolder, envOptions);
                 await WebViewHost.EnsureCoreWebView2Async(environment);
 
                 _isInitialized = true;
-                WebViewHost.CoreWebView2.Settings.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
-                WebViewHost.CoreWebView2.SourceChanged += CoreWebView2_SourceChanged;
-                WebViewHost.CoreWebView2.ContentLoading += (s, e) => LoadingBar.Visibility = Visibility.Visible;
-                WebViewHost.CoreWebView2.DOMContentLoaded += (s, e) => LoadingBar.Visibility = Visibility.Collapsed;
-                WebViewHost.CoreWebView2.DownloadStarting += CoreWebView2_DownloadStarting;
+                var core = WebViewHost.CoreWebView2;
+
+                // Use native Chromium version without Edge token so Google treats browser as standard Chrome
+                string defaultUa = core.Settings.UserAgent;
+                if (!string.IsNullOrWhiteSpace(defaultUa))
+                {
+                    core.Settings.UserAgent = Regex.Replace(defaultUa, @"\s+Edg/\S+", "");
+                }
+
+                // Disable all browser-level popups, password prompts, autofill popups, and script dialogs
+                core.Settings.IsPasswordAutosaveEnabled = false;
+                core.Settings.IsGeneralAutofillEnabled = false;
+                core.Settings.IsStatusBarEnabled = false;
+                core.Settings.AreDevToolsEnabled = false;
+                core.Settings.AreDefaultScriptDialogsEnabled = false;
+
+                // Wire security & anti-popup handlers
+                core.SourceChanged += CoreWebView2_SourceChanged;
+                core.ContentLoading += (s, e) => LoadingBar.Visibility = Visibility.Visible;
+                core.DOMContentLoaded += (s, e) => LoadingBar.Visibility = Visibility.Collapsed;
+                core.DownloadStarting += CoreWebView2_DownloadStarting;
+                core.PermissionRequested += CoreWebView2_PermissionRequested;
+                core.NewWindowRequested += CoreWebView2_NewWindowRequested;
+
+                // Intercept Google promo callout requests & Edge client-hint headers
+                core.AddWebResourceRequestedFilter("*://*.google.com/*", CoreWebView2WebResourceContext.All);
+                core.AddWebResourceRequestedFilter("*://*.google.ca/*", CoreWebView2WebResourceContext.All);
+                core.WebResourceRequested += CoreWebView2_WebResourceRequested;
+
+                // Inject anti-notification & Google Chrome-promo blocker on every page/frame
+                await core.AddScriptToExecuteOnDocumentCreatedAsync(GetAntiPopupAndPromoScript());
 
                 if (!string.IsNullOrWhiteSpace(_settings.HomePageUrl))
                 {
@@ -59,6 +89,216 @@ namespace KioskBiz.Controls
             {
                 TxtStatus.Text = $"WebView2 Initialization Error: {ex.Message}";
             }
+        }
+
+        private void CoreWebView2_PermissionRequested(object? sender, CoreWebView2PermissionRequestedEventArgs e)
+        {
+            // Silently deny notifications, geolocation, camera, mic, etc. so no browser permission popups appear
+            e.State = CoreWebView2PermissionState.Deny;
+            e.Handled = true;
+        }
+
+        private void CoreWebView2_NewWindowRequested(object? sender, CoreWebView2NewWindowRequestedEventArgs e)
+        {
+            // Block all separate popup windows; open user-clicked links inside the current kiosk tab
+            e.Handled = true;
+
+            if (e.IsUserInitiated && !string.IsNullOrWhiteSpace(e.Uri) &&
+                (e.Uri.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                 e.Uri.StartsWith("https://", StringComparison.OrdinalIgnoreCase)))
+            {
+                var filterResult = _filterEngine.EvaluateUrl(e.Uri, _settings);
+                if (!filterResult.IsBlocked && WebViewHost.CoreWebView2 != null)
+                {
+                    WebViewHost.CoreWebView2.Navigate(e.Uri);
+                }
+            }
+        }
+
+        private void CoreWebView2_WebResourceRequested(object? sender, CoreWebView2WebResourceRequestedEventArgs e)
+        {
+            try
+            {
+                string uri = e.Request.Uri ?? string.Empty;
+
+                // Block Google's floating callout promo widget ("Choose Chrome" / "Sign in to Google")
+                if (uri.IndexOf("ogs.google.com/widget/callout", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    uri.IndexOf("/widget/callout", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    if (WebViewHost.CoreWebView2 != null)
+                    {
+                        e.Response = WebViewHost.CoreWebView2.Environment.CreateWebResourceResponse(
+                            null, 204, "No Content", "");
+                    }
+                    return;
+                }
+
+                // Replace Microsoft Edge in Sec-CH-UA client hints so Google stops showing Chrome download nags
+                if (e.Request.Headers.Contains("Sec-CH-UA"))
+                {
+                    string chUa = e.Request.Headers.GetHeader("Sec-CH-UA");
+                    if (!string.IsNullOrEmpty(chUa) && chUa.Contains("Microsoft Edge", StringComparison.OrdinalIgnoreCase))
+                    {
+                        e.Request.Headers.SetHeader("Sec-CH-UA",
+                            chUa.Replace("Microsoft Edge", "Google Chrome", StringComparison.OrdinalIgnoreCase));
+                    }
+                }
+
+                if (e.Request.Headers.Contains("Sec-CH-UA-Full-Version-List"))
+                {
+                    string chUaFull = e.Request.Headers.GetHeader("Sec-CH-UA-Full-Version-List");
+                    if (!string.IsNullOrEmpty(chUaFull) && chUaFull.Contains("Microsoft Edge", StringComparison.OrdinalIgnoreCase))
+                    {
+                        e.Request.Headers.SetHeader("Sec-CH-UA-Full-Version-List",
+                            chUaFull.Replace("Microsoft Edge", "Google Chrome", StringComparison.OrdinalIgnoreCase));
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static string GetAntiPopupAndPromoScript()
+        {
+            return @"
+(function() {
+    // 1. Completely disable browser Notification API prompts
+    try {
+        if ('Notification' in window) {
+            Object.defineProperty(Notification, 'permission', { get: () => 'denied', configurable: true });
+            Notification.requestPermission = function(cb) {
+                if (typeof cb === 'function') { try { cb('denied'); } catch(e) {} }
+                return Promise.resolve('denied');
+            };
+        }
+    } catch (e) {}
+
+    // 2. Mask Edge brand in navigator.userAgentData so Google sees Chrome
+    try {
+        if (navigator.userAgentData && Array.isArray(navigator.userAgentData.brands)) {
+            const origUad = navigator.userAgentData;
+            const patchedBrands = origUad.brands.map(b =>
+                b && b.brand && b.brand.toLowerCase().includes('edge')
+                    ? { brand: 'Google Chrome', version: b.version }
+                    : b
+            );
+            const patchedUad = {
+                brands: patchedBrands,
+                mobile: origUad.mobile,
+                platform: origUad.platform,
+                getHighEntropyValues: function(hints) {
+                    return origUad.getHighEntropyValues(hints).then(v => {
+                        if (v && Array.isArray(v.brands)) {
+                            v.brands = v.brands.map(b => b && b.brand && b.brand.toLowerCase().includes('edge')
+                                ? { brand: 'Google Chrome', version: b.version } : b);
+                        }
+                        if (v && Array.isArray(v.fullVersionList)) {
+                            v.fullVersionList = v.fullVersionList.map(b => b && b.brand && b.brand.toLowerCase().includes('edge')
+                                ? { brand: 'Google Chrome', version: b.version } : b);
+                        }
+                        return v;
+                    });
+                },
+                toJSON: function() {
+                    return { brands: patchedBrands, mobile: origUad.mobile, platform: origUad.platform };
+                }
+            };
+            Object.defineProperty(navigator, 'userAgentData', { get: () => patchedUad, configurable: true });
+        }
+    } catch (e) {}
+
+    // 3. Hide Google 'Choose Chrome' / callout promo popups on Google domains
+    const host = (window.location.hostname || '').toLowerCase();
+    const isGoogle = /(^|\.)google\.[a-z.]+$/.test(host);
+    if (!isGoogle) return;
+
+    const promoPhrases = [
+        'choose chrome',
+        'the browser built by google',
+        'download chrome',
+        ""don't use chrome"",
+        'switch to chrome',
+        'try a fast, secure browser'
+    ];
+
+    function injectPromoCss() {
+        if (document.getElementById('kioskbiz-anti-promo-style')) return;
+        const style = document.createElement('style');
+        style.id = 'kioskbiz-anti-promo-style';
+        style.textContent = `
+            iframe[name=""callout""],
+            iframe[src*=""widget/callout""],
+            iframe[src*=""ogs.google.com/widget/callout""],
+            div[data-promo-id],
+            mobile-promo,
+            [aria-label*=""Choose Chrome"" i],
+            [aria-label*=""Get Chrome"" i],
+            [aria-label*=""Download Chrome"" i] {
+                display: none !important;
+                visibility: hidden !important;
+                pointer-events: none !important;
+            }
+        `;
+        (document.head || document.documentElement).appendChild(style);
+    }
+
+    function hideGooglePromos() {
+        injectPromoCss();
+        if (!document.body) return;
+
+        // If we are inside an embedded callout promo iframe, hide the whole frame content
+        if (window.self !== window.top) {
+            const frameText = (document.body.innerText || '').toLowerCase();
+            if (promoPhrases.some(p => frameText.includes(p))) {
+                document.documentElement.style.setProperty('display', 'none', 'important');
+                return;
+            }
+        }
+
+        // Hide callout iframes on the main page
+        document.querySelectorAll('iframe[name=""callout""], iframe[src*=""callout""]').forEach(el => {
+            el.style.setProperty('display', 'none', 'important');
+        });
+
+        // On Google home/non-search pages, detect and hide floating Chrome promo cards
+        const candidates = document.querySelectorAll('div[role=""dialog""], g-dialog, a[href*=""google.com/chrome""], button, [role=""button""]');
+        for (const el of candidates) {
+            if (el.closest('#search, #rso, #center_col, form')) continue;
+            const txt = (el.innerText || el.getAttribute('aria-label') || '').toLowerCase();
+            const isChromeHref = el.tagName === 'A' && (el.getAttribute('href') || '').toLowerCase().includes('google.com/chrome');
+            if (!isChromeHref && !promoPhrases.some(p => txt.includes(p))) continue;
+
+            // Walk up to the floating promo card container without touching the search form or body
+            let card = el;
+            while (card.parentElement && card.parentElement !== document.body && card.parentElement !== document.documentElement) {
+                const parent = card.parentElement;
+                if (parent.querySelector('textarea[name=""q""], input[name=""q""], #searchform, #search, #rso')) {
+                    break;
+                }
+                card = parent;
+            }
+            if (card && card !== document.body && card !== document.documentElement) {
+                card.style.setProperty('display', 'none', 'important');
+            }
+        }
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', hideGooglePromos);
+    } else {
+        hideGooglePromos();
+    }
+
+    try {
+        const observer = new MutationObserver(() => hideGooglePromos());
+        const startObserver = () => {
+            if (document.documentElement) {
+                observer.observe(document.documentElement, { childList: true, subtree: true });
+            }
+        };
+        startObserver();
+    } catch (e) {}
+})();
+";
         }
 
         private void WebViewHost_NavigationStarting(object sender, CoreWebView2NavigationStartingEventArgs e)
@@ -83,8 +323,10 @@ namespace KioskBiz.Controls
         {
             if (WebViewHost.CoreWebView2 != null)
             {
-                TxtUrl.Text = WebViewHost.CoreWebView2.Source;
+                string currentUrl = WebViewHost.CoreWebView2.Source;
+                TxtUrl.Text = currentUrl;
                 TxtStatus.Text = "Ready";
+                CurrentUrlChanged?.Invoke(this, currentUrl);
             }
         }
 
@@ -96,10 +338,12 @@ namespace KioskBiz.Controls
             string targetUrl;
             string cleanInput = input.ToLowerInvariant();
 
-            // Direct match for typing "google", "google.com", or "www.google.com"
-            if (cleanInput == "google" || cleanInput == "google.com" || cleanInput == "www.google.com")
+            // Direct match for typing "g", "go", "goo", "goog", "google", "google.ca", "google.com", etc.
+            if (cleanInput == "g" || cleanInput == "go" || cleanInput == "goo" || cleanInput == "goog" ||
+                cleanInput == "google" || cleanInput == "google.ca" || cleanInput == "www.google.ca" ||
+                cleanInput == "google.com" || cleanInput == "www.google.com")
             {
-                targetUrl = "https://www.google.com";
+                targetUrl = "https://www.google.ca";
             }
             // Check if input is already a complete URL scheme
             else if (input.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
@@ -121,8 +365,8 @@ namespace KioskBiz.Controls
             }
             else
             {
-                // Treat as Google Search query (e.g. typing "news", "weather", "hotel near me")
-                targetUrl = "https://www.google.com/search?q=" + Uri.EscapeDataString(input);
+                // Treat as Google Canada Search query (e.g. typing "news", "weather", "hotel near me")
+                targetUrl = "https://www.google.ca/search?q=" + Uri.EscapeDataString(input);
             }
 
             if (_isInitialized && WebViewHost.CoreWebView2 != null)
@@ -166,15 +410,15 @@ namespace KioskBiz.Controls
             WebViewHost.Reload();
         }
 
-        private void CoreWebView2_DownloadStarting(object sender, Microsoft.Web.WebView2.Core.CoreWebView2DownloadStartingEventArgs e)
+        private void CoreWebView2_DownloadStarting(object? sender, Microsoft.Web.WebView2.Core.CoreWebView2DownloadStartingEventArgs e)
         {
             if (_settings.BlockBrowserDownloads)
             {
                 e.Cancel = true;
+                e.Handled = true;
                 Dispatcher.Invoke(() =>
                 {
-                    MessageBox.Show("File downloads are disabled on this business center kiosk for security.", 
-                                    "Downloads Blocked", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    TxtStatus.Text = "Downloads are disabled on this kiosk for security.";
                 });
             }
         }

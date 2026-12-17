@@ -43,7 +43,10 @@ namespace KioskBiz.Admin
             ChkEnableScreensaver.IsChecked = _settings.EnableScreenSaver;
             TxtIdleTimeoutSeconds.Text = (_settings.IdleTimeoutSeconds > 0 ? _settings.IdleTimeoutSeconds : 240).ToString();
             ChkCentralSync.IsChecked = _settings.CentralSyncEnabled;
+            TxtKioskDisplayName.Text = string.IsNullOrWhiteSpace(_settings.KioskDisplayName) ? Environment.MachineName : _settings.KioskDisplayName;
             TxtCentralServerUrl.Text = _settings.CentralServerUrl;
+            TxtCentralApiKey.Text = _settings.CentralApiKey;
+            ChkAllowLiveView.IsChecked = _settings.AllowRemoteLiveView;
             TxtKioskId.Text = _settings.KioskId;
 
             // USB & Drive Security & Downloads
@@ -103,6 +106,28 @@ namespace KioskBiz.Admin
             MessageBox.Show("Installed printer list refreshed.", "Printers Refreshed", MessageBoxButton.OK, MessageBoxImage.Information);
         }
 
+        private async void BtnTestCentralConnection_Click(object sender, RoutedEventArgs e)
+        {
+            BtnTestCentralConnection.IsEnabled = false;
+            BtnTestCentralConnection.Content = "Testing...";
+            try
+            {
+                var (success, message) = await CentralManagementService.TestConnectionAsync(
+                    TxtCentralServerUrl.Text,
+                    TxtCentralApiKey.Text);
+
+                MessageBox.Show(message,
+                    success ? "Portal Connected" : "Connection Failed",
+                    MessageBoxButton.OK,
+                    success ? MessageBoxImage.Information : MessageBoxImage.Warning);
+            }
+            finally
+            {
+                BtnTestCentralConnection.Content = "🔌 Test Connection";
+                BtnTestCentralConnection.IsEnabled = true;
+            }
+        }
+
         private void BtnSave_Click(object sender, RoutedEventArgs e)
         {
             // Update Password if filled
@@ -122,7 +147,10 @@ namespace KioskBiz.Admin
             _settings.LockdownModeEnabled = ChkLockdownMode.IsChecked == true;
             _settings.HomePageUrl = TxtHomePageUrl.Text.Trim();
             _settings.CentralSyncEnabled = ChkCentralSync.IsChecked == true;
+            _settings.KioskDisplayName = string.IsNullOrWhiteSpace(TxtKioskDisplayName.Text) ? Environment.MachineName : TxtKioskDisplayName.Text.Trim();
             _settings.CentralServerUrl = TxtCentralServerUrl.Text.Trim();
+            _settings.CentralApiKey = TxtCentralApiKey.Text.Trim();
+            _settings.AllowRemoteLiveView = ChkAllowLiveView.IsChecked == true;
 
             // USB Storage & Drive & Download Security
             bool shouldBlockUsb = ChkBlockUsbStorage.IsChecked == true;
@@ -359,21 +387,61 @@ namespace KioskBiz.Admin
         #endregion
 
         #region Auto Login Registry Generation
-        private void BtnApplyAutoLoginDirect_Click(object sender, RoutedEventArgs e)
+        private bool ValidateKioskUserCredentials(out string user, out string pass)
         {
-            string user = TxtAutoLoginUser.Text.Trim();
-            string pass = TxtAutoLoginPass.Password;
+            user = TxtAutoLoginUser.Text.Trim();
+            pass = TxtAutoLoginPass.Password;
+            string confirm = TxtAutoLoginPassConfirm.Password;
 
             if (string.IsNullOrWhiteSpace(user))
             {
                 MessageBox.Show("Please enter a Windows Kiosk username.", "Validation Error", MessageBoxButton.OK, MessageBoxImage.Warning);
-                return;
+                return false;
             }
+
+            if (string.IsNullOrWhiteSpace(pass))
+            {
+                MessageBox.Show("Blank passwords are NOT allowed for the Kiosk account.\n\nPlease enter a password in 'KioskUser Password (Required)' and confirm it.", 
+                                "Password Required", MessageBoxButton.OK, MessageBoxImage.Warning);
+                TxtAutoLoginPass.Focus();
+                return false;
+            }
+
+            if (pass != confirm)
+            {
+                MessageBox.Show("KioskUser Password and Confirm KioskUser Password do not match.", 
+                                "Password Mismatch", MessageBoxButton.OK, MessageBoxImage.Warning);
+                TxtAutoLoginPassConfirm.Focus();
+                return false;
+            }
+
+            return true;
+        }
+
+        private void BtnUpdateKioskUserPassword_Click(object sender, RoutedEventArgs e)
+        {
+            if (!ValidateKioskUserCredentials(out string user, out string pass)) return;
+
+            bool updated = AutoLoginHelper.UpdateWindowsUserPassword(user, pass, out string message);
+            if (updated)
+            {
+                MessageBox.Show(message, "Password Updated", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+            else
+            {
+                MessageBox.Show($"Unable to update password for '{user}':\n{message}\n\nNote: Updating a Windows user password requires Administrator rights.", 
+                                "Password Update Failed", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+        }
+
+        private void BtnApplyAutoLoginDirect_Click(object sender, RoutedEventArgs e)
+        {
+            if (!ValidateKioskUserCredentials(out string user, out string pass)) return;
 
             bool success = AutoLoginHelper.ApplyAutoLoginDirect(user, pass, out string error);
             if (success)
             {
-                MessageBox.Show($"Windows Auto-Login AND Startup Shortcut created successfully for user '{user}'!\n\nNext time Windows restarts, it will automatically log into '{user}' and launch KioskBiz.", 
+                MessageBox.Show($"Windows Auto-Login AND Startup Shortcut created successfully for user '{user}'!\n\nThe account password was synced and set to NEVER expire.\nNext time Windows restarts, it will automatically log into '{user}' and launch KioskBiz.", 
                                 "Auto-Login & Auto-Start Configured", MessageBoxButton.OK, MessageBoxImage.Information);
             }
             else
@@ -408,38 +476,24 @@ namespace KioskBiz.Admin
 
         private void BtnCreateKioskUserAccount_Click(object sender, RoutedEventArgs e)
         {
-            string user = TxtAutoLoginUser.Text.Trim();
-            string pass = TxtAutoLoginPass.Password;
-
-            if (string.IsNullOrWhiteSpace(user))
-            {
-                MessageBox.Show("Please enter a Windows username to create.", "Validation Error", MessageBoxButton.OK, MessageBoxImage.Warning);
-                return;
-            }
+            if (!ValidateKioskUserCredentials(out string user, out string pass)) return;
 
             bool created = AutoLoginHelper.CreateWindowsUserAccount(user, pass, out string message);
             if (created)
             {
-                MessageBox.Show($"Windows User Account '{user}' created successfully!\nNow click 'Enable Auto-Login Direct to Windows' to complete setup.", 
+                MessageBox.Show($"Windows User Account '{user}' created/configured successfully with a non-expiring password!\n\nNow click 'Enable Auto-Login & Auto-Start (1-Click)' to complete setup.", 
                                 "Account Created", MessageBoxButton.OK, MessageBoxImage.Information);
             }
             else
             {
-                MessageBox.Show($"Account Creation Result:\n{message}\n\nNote: Creating a Windows user requires Administrator rights, or the account '{user}' may already exist.", 
-                                "Account Creation Notice", MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show($"Account Creation Result:\n{message}\n\nNote: Creating a Windows user requires Administrator rights and must meet Windows password rules.", 
+                                "Account Creation Notice", MessageBoxButton.OK, MessageBoxImage.Warning);
             }
         }
 
         private void BtnGenAutoLoginReg_Click(object sender, RoutedEventArgs e)
         {
-            string user = TxtAutoLoginUser.Text.Trim();
-            string pass = TxtAutoLoginPass.Password;
-
-            if (string.IsNullOrWhiteSpace(user))
-            {
-                MessageBox.Show("Please specify a Windows Kiosk username.", "Validation Error", MessageBoxButton.OK, MessageBoxImage.Warning);
-                return;
-            }
+            if (!ValidateKioskUserCredentials(out string user, out string pass)) return;
 
             string script = AutoLoginHelper.GenerateAutoLoginRegScript(user, pass);
             string tempFile = AutoLoginHelper.ExportScriptToTempFile(script);

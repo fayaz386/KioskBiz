@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Text;
 using Microsoft.Win32;
 
 namespace KioskBiz.Services
@@ -22,12 +23,88 @@ namespace KioskBiz.Services
             return Environment.ProcessPath ?? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "KioskBiz.exe");
         }
 
+        private static string EscapePsSingleQuoted(string value)
+        {
+            return (value ?? string.Empty).Replace("'", "''");
+        }
+
+        private static bool RunElevatedPowerShell(string scriptBody, out string errorMessage)
+        {
+            errorMessage = string.Empty;
+            string errFile = Path.Combine(Path.GetTempPath(), $"KioskBizPsErr_{Guid.NewGuid():N}.txt");
+            try
+            {
+                string escapedErrFile = EscapePsSingleQuoted(errFile);
+                string wrappedScript = $@"
+$ErrorActionPreference = 'Stop'
+try {{
+{scriptBody}
+    exit 0
+}} catch {{
+    $_.Exception.Message | Out-File -FilePath '{escapedErrFile}' -Encoding utf8
+    exit 1
+}}";
+
+                string encodedCommand = Convert.ToBase64String(Encoding.Unicode.GetBytes(wrappedScript));
+                bool isElevated = DriveSecurityHelper.IsAdminUserLoggedOn();
+
+                var startInfo = new ProcessStartInfo
+                {
+                    FileName = "powershell.exe",
+                    Arguments = $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand {encodedCommand}",
+                    UseShellExecute = !isElevated,
+                    CreateNoWindow = isElevated,
+                    WindowStyle = ProcessWindowStyle.Hidden
+                };
+
+                if (!isElevated)
+                {
+                    startInfo.Verb = "runas";
+                }
+
+                using (var process = Process.Start(startInfo))
+                {
+                    if (process == null)
+                    {
+                        errorMessage = "Unable to start PowerShell.";
+                        return false;
+                    }
+
+                    process.WaitForExit();
+                    if (process.ExitCode == 0)
+                    {
+                        return true;
+                    }
+
+                    if (File.Exists(errFile))
+                    {
+                        errorMessage = File.ReadAllText(errFile).Trim();
+                    }
+
+                    if (string.IsNullOrWhiteSpace(errorMessage))
+                    {
+                        errorMessage = $"Operation failed with exit code {process.ExitCode}.";
+                    }
+                    return false;
+                }
+            }
+            catch (Exception ex)
+            {
+                errorMessage = ex.Message;
+                return false;
+            }
+            finally
+            {
+                try { if (File.Exists(errFile)) File.Delete(errFile); } catch { }
+            }
+        }
+
         public static bool CheckAutoLoginStatus(out string username)
         {
             username = string.Empty;
             try
             {
-                using (RegistryKey key = Registry.LocalMachine.OpenSubKey(WinLogonKey))
+                using (RegistryKey? key = Registry.LocalMachine.OpenSubKey(WinLogonKey))
                 {
                     if (key != null)
                     {
@@ -48,105 +125,66 @@ namespace KioskBiz.Services
         {
             errorMessage = string.Empty;
 
+            if (string.IsNullOrWhiteSpace(username))
+            {
+                errorMessage = "Username cannot be blank.";
+                return false;
+            }
+
+            if (string.IsNullOrWhiteSpace(password))
+            {
+                errorMessage = "KioskUser password cannot be blank. Please set a non-blank password.";
+                return false;
+            }
+
             string targetExe = GetTargetExePath();
             string machineName = Environment.MachineName;
 
             // 1. Create Startup Shortcut for target user automatically
             CreateStartupShortcutForUser(username, targetExe, out _);
 
-            // 2. Try direct HKLM Registry Write first
-            try
-            {
-                using (RegistryKey pwdLessKey = Registry.LocalMachine.OpenSubKey(PasswordLessKey, true))
-                {
-                    if (pwdLessKey != null)
-                    {
-                        pwdLessKey.SetValue("DevicePasswordLessBuildVersion", 0, RegistryValueKind.DWord);
-                    }
-                }
+            // 2. Sync Windows user password + PasswordNeverExpires + write Winlogon & Auto-Run registry keys
+            string safeUser = EscapePsSingleQuoted(username);
+            string safePass = EscapePsSingleQuoted(password);
+            string safeDomain = EscapePsSingleQuoted(machineName);
+            string safeExe = EscapePsSingleQuoted(targetExe);
 
-                using (RegistryKey powerKey = Registry.LocalMachine.OpenSubKey(PowerPolicyKey, true))
-                {
-                    if (powerKey != null)
-                    {
-                        powerKey.SetValue("HiberbootEnabled", 0, RegistryValueKind.DWord);
-                    }
-                }
+            string script = $@"
+    $user = '{safeUser}'
+    $pass = '{safePass}'
+    $domain = '{safeDomain}'
+    $exe = '{safeExe}'
 
-                using (RegistryKey runKey = Registry.LocalMachine.OpenSubKey(RunKey, true))
-                {
-                    if (runKey != null)
-                    {
-                        runKey.SetValue("KioskBiz", $"\"{targetExe}\"", RegistryValueKind.String);
-                    }
-                }
+    if ([ADSI]::Exists(""WinNT://./$user,user"")) {{
+        $u = [ADSI]""WinNT://./$user,user""
+        $u.SetPassword($pass)
+        $u.UserFlags.Value = ($u.UserFlags.Value -bor 0x10000 -bor 0x40)
+        $u.PasswordExpired = 0
+        $u.SetInfo()
+    }}
 
-                using (RegistryKey key = Registry.LocalMachine.OpenSubKey(WinLogonKey, true))
-                {
-                    if (key != null)
-                    {
-                        key.SetValue("AutoAdminLogon", "1", RegistryValueKind.String);
-                        key.SetValue("DefaultUserName", username, RegistryValueKind.String);
-                        key.SetValue("DefaultPassword", password ?? "", RegistryValueKind.String);
-                        key.SetValue("DefaultDomainName", machineName, RegistryValueKind.String);
-                        key.SetValue("ForceAutoLogon", "1", RegistryValueKind.String);
-                        return true;
-                    }
-                }
-            }
-            catch
-            {
-                // Direct write blocked by UAC/SecurityException; fallback to elevated cmd reg add
-                return ApplyAutoLoginElevated(username, password, out errorMessage);
-            }
+    $wl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+    Set-ItemProperty -Path $wl -Name 'AutoAdminLogon' -Value '1' -Type String
+    Set-ItemProperty -Path $wl -Name 'DefaultUserName' -Value $user -Type String
+    Set-ItemProperty -Path $wl -Name 'DefaultPassword' -Value $pass -Type String
+    Set-ItemProperty -Path $wl -Name 'DefaultDomainName' -Value $domain -Type String
+    Set-ItemProperty -Path $wl -Name 'ForceAutoLogon' -Value '1' -Type String
 
-            return ApplyAutoLoginElevated(username, password, out errorMessage);
-        }
+    $pl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\PasswordLess\Device'
+    if (Test-Path $pl) {{
+        Set-ItemProperty -Path $pl -Name 'DevicePasswordLessBuildVersion' -Value 0 -Type DWord
+    }}
 
-        private static bool ApplyAutoLoginElevated(string username, string password, out string errorMessage)
-        {
-            errorMessage = string.Empty;
-            try
-            {
-                string targetExe = GetTargetExePath();
-                string machineName = Environment.MachineName;
-                string safeExe = targetExe.Replace("\"", "");
-                string safePass = (password ?? "").Replace("\"", "\\\"");
+    $pwr = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power'
+    if (Test-Path $pwr) {{
+        Set-ItemProperty -Path $pwr -Name 'HiberbootEnabled' -Value 0 -Type DWord
+    }}
 
-                // Sync Windows account password if provided
-                string syncUserCmd = string.IsNullOrWhiteSpace(safePass)
-                    ? $"net user \"{username}\" \"\""
-                    : $"net user \"{username}\" \"{safePass}\"";
+    $run = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
+    Set-ItemProperty -Path $run -Name 'KioskBiz' -Value ""`""$exe`"""" -Type String
+";
 
-                string cmdArgs = $"/c {syncUserCmd} & " +
-                                 $"reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\" /v AutoAdminLogon /t REG_SZ /d 1 /f & " +
-                                 $"reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\" /v DefaultUserName /t REG_SZ /d \"{username}\" /f & " +
-                                 $"reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\" /v DefaultPassword /t REG_SZ /d \"{safePass}\" /f & " +
-                                 $"reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\" /v DefaultDomainName /t REG_SZ /d \"{machineName}\" /f & " +
-                                 $"reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\" /v ForceAutoLogon /t REG_SZ /d 1 /f & " +
-                                 $"reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\PasswordLess\\Device\" /v DevicePasswordLessBuildVersion /t REG_DWORD /d 0 /f & " +
-                                 $"reg add \"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power\" /v HiberbootEnabled /t REG_DWORD /d 0 /f & " +
-                                 $"reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run\" /v KioskBiz /t REG_SZ /d \"\"\"{safeExe}\"\"\" /f";
-
-                var startInfo = new ProcessStartInfo
-                {
-                    FileName = "cmd.exe",
-                    Arguments = cmdArgs,
-                    Verb = "runas",
-                    UseShellExecute = true
-                };
-
-                using (var process = Process.Start(startInfo))
-                {
-                    process?.WaitForExit();
-                    return true;
-                }
-            }
-            catch (Exception ex)
-            {
-                errorMessage = ex.Message;
-            }
-            return false;
+            return RunElevatedPowerShell(script, out errorMessage);
         }
 
         public static bool DisableAutoLoginDirect(out string errorMessage)
@@ -159,7 +197,7 @@ namespace KioskBiz.Services
             errorMessage = string.Empty;
             try
             {
-                using (RegistryKey key = Registry.LocalMachine.OpenSubKey(WinLogonKey, true))
+                using (RegistryKey? key = Registry.LocalMachine.OpenSubKey(WinLogonKey, true))
                 {
                     if (key != null)
                     {
@@ -168,7 +206,7 @@ namespace KioskBiz.Services
                         key.SetValue("ForceAutoLogon", "0", RegistryValueKind.String);
                     }
                 }
-                using (RegistryKey runKey = Registry.LocalMachine.OpenSubKey(RunKey, true))
+                using (RegistryKey? runKey = Registry.LocalMachine.OpenSubKey(RunKey, true))
                 {
                     if (runKey != null)
                     {
@@ -179,35 +217,22 @@ namespace KioskBiz.Services
             }
             catch
             {
-                // Catch all SecurityExceptions / UnauthorizedAccessExceptions and use elevated CMD
                 return DisableAutoLoginElevated(out errorMessage);
             }
         }
 
         private static bool DisableAutoLoginElevated(out string errorMessage)
         {
-            errorMessage = string.Empty;
-            try
-            {
-                var startInfo = new ProcessStartInfo
-                {
-                    FileName = "cmd.exe",
-                    Arguments = "/c reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\" /v AutoAdminLogon /t REG_SZ /d 0 /f & reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\" /v ForceAutoLogon /t REG_SZ /d 0 /f & reg delete \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run\" /v KioskBiz /f >nul 2>&1 & exit /b 0",
-                    Verb = "runas",
-                    UseShellExecute = true
-                };
+            string script = @"
+    $wl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+    Set-ItemProperty -Path $wl -Name 'AutoAdminLogon' -Value '0' -Type String
+    Set-ItemProperty -Path $wl -Name 'DefaultPassword' -Value '' -Type String
+    Set-ItemProperty -Path $wl -Name 'ForceAutoLogon' -Value '0' -Type String
 
-                using (var process = Process.Start(startInfo))
-                {
-                    process?.WaitForExit();
-                    return true;
-                }
-            }
-            catch (Exception ex)
-            {
-                errorMessage = ex.Message;
-            }
-            return false;
+    $run = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
+    Remove-ItemProperty -Path $run -Name 'KioskBiz' -ErrorAction SilentlyContinue
+";
+            return RunElevatedPowerShell(script, out errorMessage);
         }
 
         public static bool SetGlobalAutoRunRegistry(string exePath, out string errorMessage)
@@ -215,7 +240,7 @@ namespace KioskBiz.Services
             errorMessage = string.Empty;
             try
             {
-                using (RegistryKey key = Registry.LocalMachine.OpenSubKey(RunKey, true))
+                using (RegistryKey? key = Registry.LocalMachine.OpenSubKey(RunKey, true))
                 {
                     if (key != null)
                     {
@@ -226,23 +251,12 @@ namespace KioskBiz.Services
             }
             catch
             {
-                // Fallback to elevated cmd
-                try
-                {
-                    var startInfo = new ProcessStartInfo
-                    {
-                        FileName = "cmd.exe",
-                        Arguments = $"/c reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run\" /v KioskBiz /t REG_SZ /d \"\"\"{exePath}\"\"\" /f",
-                        Verb = "runas",
-                        UseShellExecute = true
-                    };
-                    using (var p = Process.Start(startInfo))
-                    {
-                        p?.WaitForExit();
-                        return true;
-                    }
-                }
-                catch { }
+                string safeExe = EscapePsSingleQuoted(exePath);
+                string script = $@"
+    $run = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
+    Set-ItemProperty -Path $run -Name 'KioskBiz' -Value ""`""{safeExe}`"""" -Type String
+";
+                return RunElevatedPowerShell(script, out errorMessage);
             }
             return false;
         }
@@ -269,7 +283,7 @@ namespace KioskBiz.Services
 
                 string shortcutPath = Path.Combine(startupFolder, "KioskBiz.lnk");
 
-                string psCommand = $"$WshShell = New-Object -ComObject WScript.Shell; $Shortcut = $WshShell.CreateShortcut('{shortcutPath}'); $Shortcut.TargetPath = '{exePath}'; $Shortcut.WorkingDirectory = '{Path.GetDirectoryName(exePath)}'; $Shortcut.Save()";
+                string psCommand = $"$WshShell = New-Object -ComObject WScript.Shell; $Shortcut = $WshShell.CreateShortcut('{EscapePsSingleQuoted(shortcutPath)}'); $Shortcut.TargetPath = '{EscapePsSingleQuoted(exePath)}'; $Shortcut.WorkingDirectory = '{EscapePsSingleQuoted(Path.GetDirectoryName(exePath) ?? string.Empty)}'; $Shortcut.Save()";
 
                 var startInfo = new ProcessStartInfo
                 {
@@ -298,30 +312,97 @@ namespace KioskBiz.Services
         public static bool CreateWindowsUserAccount(string username, string password, out string outputMessage)
         {
             outputMessage = string.Empty;
-            try
-            {
-                var startInfo = new ProcessStartInfo
-                {
-                    FileName = "net.exe",
-                    Arguments = $"user \"{username}\" \"{password}\" /add /comment:\"Hotel Business Centre Kiosk Account\"",
-                    Verb = "runas",
-                    UseShellExecute = true
-                };
 
-                using (var process = Process.Start(startInfo))
-                {
-                    process?.WaitForExit();
-                    if (process == null || process.ExitCode == 0)
-                    {
-                        outputMessage = $"Windows user account '{username}' created successfully.";
-                        return true;
-                    }
-                }
-            }
-            catch (Exception ex)
+            if (string.IsNullOrWhiteSpace(username))
             {
-                outputMessage = ex.Message;
+                outputMessage = "Username cannot be blank.";
+                return false;
             }
+
+            if (string.IsNullOrWhiteSpace(password))
+            {
+                outputMessage = "Password cannot be blank. Please enter a password for the KioskUser account.";
+                return false;
+            }
+
+            string safeUser = EscapePsSingleQuoted(username);
+            string safePass = EscapePsSingleQuoted(password);
+
+            string script = $@"
+    $user = '{safeUser}'
+    $pass = '{safePass}'
+
+    if (-not [ADSI]::Exists(""WinNT://./$user,user"")) {{
+        $netOutput = & net.exe user $user $pass /add /comment:""Hotel Business Centre Kiosk Account"" /passwordchg:no /expires:never 2>&1
+        if ($LASTEXITCODE -ne 0) {{
+            throw ($netOutput -join "" `n"")
+        }}
+    }}
+
+    $u = [ADSI]""WinNT://./$user,user""
+    $u.SetPassword($pass)
+    $u.UserFlags.Value = ($u.UserFlags.Value -bor 0x10000 -bor 0x40)
+    $u.PasswordExpired = 0
+    $u.SetInfo()
+";
+
+            if (RunElevatedPowerShell(script, out string err))
+            {
+                outputMessage = $"Windows user account '{username}' created/configured with a non-expiring password.";
+                return true;
+            }
+
+            outputMessage = err;
+            return false;
+        }
+
+        public static bool UpdateWindowsUserPassword(string username, string password, out string outputMessage)
+        {
+            outputMessage = string.Empty;
+
+            if (string.IsNullOrWhiteSpace(username))
+            {
+                outputMessage = "Username cannot be blank.";
+                return false;
+            }
+
+            if (string.IsNullOrWhiteSpace(password))
+            {
+                outputMessage = "Password cannot be blank. Please enter a non-blank password.";
+                return false;
+            }
+
+            string safeUser = EscapePsSingleQuoted(username);
+            string safePass = EscapePsSingleQuoted(password);
+
+            string script = $@"
+    $user = '{safeUser}'
+    $pass = '{safePass}'
+
+    if (-not [ADSI]::Exists(""WinNT://./$user,user"")) {{
+        throw ""Windows account '$user' does not exist yet. Click 'Create Windows KioskUser Account' first.""
+    }}
+
+    $u = [ADSI]""WinNT://./$user,user""
+    $u.SetPassword($pass)
+    $u.UserFlags.Value = ($u.UserFlags.Value -bor 0x10000 -bor 0x40)
+    $u.PasswordExpired = 0
+    $u.SetInfo()
+
+    $wl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+    $curUser = (Get-ItemProperty -Path $wl -Name 'DefaultUserName' -ErrorAction SilentlyContinue).DefaultUserName
+    if ($curUser -and $curUser.Equals($user, [System.StringComparison]::OrdinalIgnoreCase)) {{
+        Set-ItemProperty -Path $wl -Name 'DefaultPassword' -Value $pass -Type String
+    }}
+";
+
+            if (RunElevatedPowerShell(script, out string err))
+            {
+                outputMessage = $"Password updated for Windows account '{username}'. Password is set to NEVER expire and Auto-Login was synced.";
+                return true;
+            }
+
+            outputMessage = err;
             return false;
         }
 
@@ -337,13 +418,14 @@ namespace KioskBiz.Services
             }
 
             string escapedExePath = exePath.Replace("\\", "\\\\");
+            string escapedPassword = (password ?? string.Empty).Replace("\\", "\\\\").Replace("\"", "\\\"");
 
             return $@"Windows Registry Editor Version 5.00
 
 [HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon]
 ""AutoAdminLogon""=""1""
 ""DefaultUserName""=""{username}""
-""DefaultPassword""=""{password}""
+""DefaultPassword""=""{escapedPassword}""
 ""DefaultDomainName""=""{domain}""
 ""ForceAutoLogon""=""1""
 

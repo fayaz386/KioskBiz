@@ -54,6 +54,7 @@ namespace KioskBiz
 
             // Wire Control Events
             MainBrowserControl.ResetSessionRequested += (s, e) => ResetGuestSession();
+            MainBrowserControl.CurrentUrlChanged += (s, url) => _centralService?.UpdateCurrentUrl(url);
             MainAppLauncherControl.AppLaunched += (s, app) =>
             {
                 if (app != null && (app.ExecutablePath.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
@@ -63,6 +64,7 @@ namespace KioskBiz
                     TabBrowser.IsChecked = true;
                     MainBrowserControl.Visibility = Visibility.Visible;
                     MainAppLauncherControl.Visibility = Visibility.Collapsed;
+                    _centralService?.UpdateKioskState("Web Browser", _screenSaverWindow != null);
                 }
                 else
                 {
@@ -74,6 +76,7 @@ namespace KioskBiz
             // Start Central Management Sync Service
             _centralService = new CentralManagementService(_settings);
             _centralService.RemoteCommandReceived += CentralService_RemoteCommandReceived;
+            _centralService.RemoteNavigateRequested += CentralService_RemoteNavigateRequested;
             _centralService.RemoteConfigReceived += CentralService_RemoteConfigReceived;
             _centralService.Start(_settings);
 
@@ -123,10 +126,12 @@ namespace KioskBiz
             _screenSaverWindow.DismissRequested += (s, e) =>
             {
                 _screenSaverWindow = null;
+                _centralService?.UpdateKioskState(TabApps.IsChecked == true ? "Applications" : "Web Browser", false);
                 Activate();
                 Focus();
             };
 
+            _centralService?.UpdateKioskState("Screensaver", true);
             _screenSaverWindow.Show();
         }
 
@@ -194,7 +199,7 @@ namespace KioskBiz
             }
             else if (_settings.LockdownModeEnabled)
             {
-                // KioskUser account: Enforce full kiosk lockdown, hide taskbar, and block Save As
+                // KioskUser account: Enforce full kiosk lockdown, hide taskbar, suppress Windows notifications, and block Save As
                 WindowStyle = WindowStyle.None;
                 WindowState = WindowState.Maximized;
                 ResizeMode = ResizeMode.NoResize;
@@ -202,6 +207,7 @@ namespace KioskBiz
                 ShowInTaskbar = false;
                 _keyboardHook.EnableLockdown(true);
                 TaskbarSecurityHelper.SetTaskbarVisible(false);
+                DriveSecurityHelper.SetWindowsNotificationsDisabled(true);
                 _processSupervisor.SetDriveBlockActive(_settings.BlockDriveAccess);
                 if (_settings.BlockDriveAccess)
                 {
@@ -230,6 +236,7 @@ namespace KioskBiz
             {
                 MainBrowserControl.Visibility = Visibility.Visible;
                 MainAppLauncherControl.Visibility = Visibility.Collapsed;
+                _centralService?.UpdateKioskState("Web Browser", _screenSaverWindow != null);
             }
         }
 
@@ -239,6 +246,7 @@ namespace KioskBiz
             {
                 MainBrowserControl.Visibility = Visibility.Collapsed;
                 MainAppLauncherControl.Visibility = Visibility.Visible;
+                _centralService?.UpdateKioskState("Applications", _screenSaverWindow != null);
             }
         }
 
@@ -253,7 +261,7 @@ namespace KioskBiz
                 await MainBrowserControl.ClearSessionAsync();
 
                 // 3. Explicitly enforce browser home page navigation
-                string homeUrl = string.IsNullOrWhiteSpace(_settings.HomePageUrl) ? "https://www.google.com" : _settings.HomePageUrl;
+                string homeUrl = string.IsNullOrWhiteSpace(_settings.HomePageUrl) || _settings.HomePageUrl == "https://www.google.com" ? "https://www.google.ca" : _settings.HomePageUrl;
                 MainBrowserControl.NavigateToUrl(homeUrl);
 
                 // 4. Reset tab view back to Web Browser home tab
@@ -361,6 +369,10 @@ namespace KioskBiz
                 {
                     ResetGuestSession();
                 }
+                else if (action.Equals("show_screensaver", StringComparison.OrdinalIgnoreCase))
+                {
+                    ShowScreenSaver();
+                }
                 else if (action.Equals("restart_app", StringComparison.OrdinalIgnoreCase))
                 {
                     TaskbarSecurityHelper.SetTaskbarVisible(true);
@@ -372,6 +384,23 @@ namespace KioskBiz
                     TaskbarSecurityHelper.SetTaskbarVisible(true);
                     System.Diagnostics.Process.Start("shutdown.exe", "/r /t 0");
                 }
+            });
+        }
+
+        private void CentralService_RemoteNavigateRequested(object? sender, string url)
+        {
+            Dispatcher.Invoke(() =>
+            {
+                if (_screenSaverWindow != null)
+                {
+                    _screenSaverWindow.Close();
+                    _screenSaverWindow = null;
+                }
+                TabBrowser.IsChecked = true;
+                MainBrowserControl.Visibility = Visibility.Visible;
+                MainAppLauncherControl.Visibility = Visibility.Collapsed;
+                MainBrowserControl.NavigateToUrl(url);
+                _centralService?.UpdateKioskState("Web Browser", false);
             });
         }
 

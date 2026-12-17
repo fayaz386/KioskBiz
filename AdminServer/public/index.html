@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>KioskBiz Fleet Monitoring Portal</title>
+    <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+    <!-- Login View -->
+    <div id="loginView" class="login-shell">
+        <div class="login-card">
+            <div class="login-logo">
+                <div class="brand-icon">K</div>
+                <div>
+                    <h1>KioskBiz Fleet Portal</h1>
+                    <div class="sub">Central Kiosk Monitoring &amp; Live View</div>
+                </div>
+            </div>
+            <div id="loginError" class="alert-error hidden"></div>
+            <form id="loginForm">
+                <div class="form-group">
+                    <label for="loginUser">Admin Username</label>
+                    <input type="text" id="loginUser" value="admin" autocomplete="username" required>
+                </div>
+                <div class="form-group">
+                    <label for="loginPass">Password</label>
+                    <input type="password" id="loginPass" placeholder="Enter portal password" autocomplete="current-password" required>
+                </div>
+                <button type="submit" class="btn btn-primary btn-full" id="btnLogin">Sign In to Portal</button>
+            </form>
+            <p style="margin-top:16px; font-size:12px; color:#64748b; text-align:center;">
+                Default credentials on first install: <code>admin</code> / <code>admin123</code>
+            </p>
+        </div>
+    </div>
+
+    <!-- Main App Shell -->
+    <div id="appShell" class="hidden">
+        <header class="topbar">
+            <div class="topbar-left">
+                <div class="brand-wrap">
+                    <div class="brand-icon" style="width:36px; height:36px; font-size:16px;">K</div>
+                    <div>
+                        <div class="brand-title">KioskBiz Fleet Portal</div>
+                        <div class="brand-sub">West Star Hospitality Group Ltd.</div>
+                    </div>
+                </div>
+                <nav class="nav-tabs">
+                    <button class="nav-tab active" data-tab="dashboard">Dashboard</button>
+                    <button class="nav-tab" data-tab="livewall">Live Wall</button>
+                    <button class="nav-tab" data-tab="events">Activity Log</button>
+                    <button class="nav-tab" data-tab="setup">Connect Kiosk &amp; Settings</button>
+                </nav>
+            </div>
+            <div class="topbar-right">
+                <span class="live-pill"><span class="pulse-dot"></span> Portal Live</span>
+                <span style="color:#94a3b8;">Signed in as <strong id="lblAdminUser" style="color:#f8fafc;">admin</strong></span>
+                <button class="btn btn-outline btn-sm" id="btnLogout">Logout</button>
+            </div>
+        </header>
+
+        <main class="container">
+            <!-- TAB 1: DASHBOARD -->
+            <section id="tab-dashboard">
+                <div class="kpi-grid">
+                    <div class="kpi-card">
+                        <div class="kpi-label">Registered Kiosks</div>
+                        <div class="kpi-value" id="kpiTotal">0</div>
+                        <div class="kpi-sub">All paired computers</div>
+                    </div>
+                    <div class="kpi-card green">
+                        <div class="kpi-label">Online Now</div>
+                        <div class="kpi-value" style="color:#34d399;" id="kpiOnline">0</div>
+                        <div class="kpi-sub">Active heartbeat (&lt;20s)</div>
+                    </div>
+                    <div class="kpi-card red">
+                        <div class="kpi-label">Offline</div>
+                        <div class="kpi-value" style="color:#f87171;" id="kpiOffline">0</div>
+                        <div class="kpi-sub">Powered off or disconnected</div>
+                    </div>
+                    <div class="kpi-card purple">
+                        <div class="kpi-label">In Use / Screensaver</div>
+                        <div class="kpi-value" style="color:#c4b5fd;" id="kpiState">0 / 0</div>
+                        <div class="kpi-sub">Active guests vs idle</div>
+                    </div>
+                </div>
+
+                <div class="card">
+                    <div class="card-header">
+                        <h2>Kiosk Computers</h2>
+                        <div class="toolbar-group">
+                            <input type="text" id="txtSearch" class="search-input" placeholder="Search name, hotel, IP...">
+                            <select id="selStatus" class="filter-select">
+                                <option value="all">All Status</option>
+                                <option value="online">Online Only</option>
+                                <option value="offline">Offline Only</option>
+                            </select>
+                            <button class="btn btn-amber btn-sm" onclick="sendGlobalCommand('reset_session')">Reset All Sessions</button>
+                            <button class="btn btn-outline btn-sm" onclick="sendGlobalCommand('show_screensaver')">Screensaver All</button>
+                            <button class="btn btn-red btn-sm" onclick="sendGlobalCommand('restart_app')">Restart All Apps</button>
+                        </div>
+                    </div>
+                    <div class="table-wrap">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>Screen</th>
+                                    <th>Status</th>
+                                    <th>Kiosk / PC</th>
+                                    <th>Hotel</th>
+                                    <th>IP / User</th>
+                                    <th>Mode</th>
+                                    <th>Active Tab &amp; URL</th>
+                                    <th>Last Seen</th>
+                                    <th>Actions</th>
+                                </tr>
+                            </thead>
+                            <tbody id="kioskTableBody">
+                                <tr><td colspan="9" style="text-align:center; padding:32px; color:#94a3b8;">Loading kiosks...</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </section>
+
+            <!-- TAB 2: LIVE WALL -->
+            <section id="tab-livewall" class="hidden">
+                <div class="card" style="margin-bottom:18px;">
+                    <div class="card-header">
+                        <div>
+                            <h2>Multi-Kiosk Live Wall</h2>
+                            <div style="font-size:12px; color:#94a3b8; margin-top:2px;">Streams live screen updates (~1 FPS) from all online kiosks while this tab is open. Click any screen to expand.</div>
+                        </div>
+                        <div class="toolbar-group">
+                            <select id="selWallCols" class="filter-select">
+                                <option value="2">2 Columns (Best for 4 Kiosks)</option>
+                                <option value="3">3 Columns</option>
+                                <option value="4">4 Columns</option>
+                            </select>
+                            <button class="btn btn-outline btn-sm" id="btnToggleWallPause">Pause Wall</button>
+                        </div>
+                    </div>
+                </div>
+                <div id="liveWallGrid" class="wall-grid"></div>
+            </section>
+
+            <!-- TAB 3: ACTIVITY LOG -->
+            <section id="tab-events" class="hidden">
+                <div class="card">
+                    <div class="card-header">
+                        <h2>Recent Fleet Activity &amp; Audit Log</h2>
+                        <button class="btn btn-outline btn-sm" onclick="fetchEvents()">Refresh Log</button>
+                    </div>
+                    <div class="table-wrap">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>Time</th>
+                                    <th>Type</th>
+                                    <th>Kiosk</th>
+                                    <th>Details</th>
+                                </tr>
+                            </thead>
+                            <tbody id="eventsTableBody">
+                                <tr><td colspan="4" style="text-align:center; padding:24px; color:#94a3b8;">No events recorded yet.</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </section>
+
+            <!-- TAB 4: SETUP & SETTINGS -->
+            <section id="tab-setup" class="hidden">
+                <div class="two-col">
+                    <div class="card">
+                        <div class="card-header">
+                            <h2>How to Connect a Kiosk Computer</h2>
+                        </div>
+                        <div style="padding:20px;">
+                            <p style="font-size:13px; color:#cbd5e1; margin-bottom:16px;">
+                                Each KioskBiz computer connects outbound to this portal over HTTP/HTTPS — no firewall ports need to be opened on your hotel kiosk PCs.
+                            </p>
+                            <div class="form-group">
+                                <label>1. Monitoring Portal URL (paste into KioskBiz Admin)</label>
+                                <div class="copy-box">
+                                    <input type="text" id="txtPortalUrlReadonly" readonly>
+                                    <button class="btn btn-primary btn-sm" onclick="copyField('txtPortalUrlReadonly')">Copy</button>
+                                </div>
+                            </div>
+                            <div class="form-group">
+                                <label>2. Portal Connection Key (paste into KioskBiz Admin)</label>
+                                <div class="copy-box">
+                                    <input type="text" id="txtApiKeyReadonly" readonly>
+                                    <button class="btn btn-primary btn-sm" onclick="copyField('txtApiKeyReadonly')">Copy</button>
+                                </div>
+                            </div>
+                            <ol class="step-list">
+                                <li><span class="step-num">1</span><span>Open <strong>KioskBiz</strong> on the kiosk computer and open <strong>Admin Settings</strong> (<code>Ctrl+Shift+Alt+A</code> or triple-click top-left).</span></li>
+                                <li><span class="step-num">2</span><span>Under <strong>General &amp; Security → Central Monitoring Portal</strong>, check <strong>Enable Monitoring Portal Sync</strong>.</span></li>
+                                <li><span class="step-num">3</span><span>Set a friendly <strong>Kiosk Name / Location</strong> (e.g. <em>Lobby Kiosk #1</em>), paste the <strong>Portal URL</strong> and <strong>Connection Key</strong> above, and ensure <strong>Allow Remote Live Screen View</strong> is checked.</span></li>
+                                <li><span class="step-num">4</span><span>Click <strong>Test Connection</strong> then <strong>Save Settings</strong>. The computer will appear automatically on the Dashboard within 5 seconds.</span></li>
+                            </ol>
+                        </div>
+                    </div>
+
+                    <div class="card">
+                        <div class="card-header">
+                            <h2>Portal Security &amp; Live Server Settings</h2>
+                        </div>
+                        <div style="padding:20px;">
+                            <div id="settingsFeedback" class="hidden"></div>
+                            <form id="portalSettingsForm">
+                                <div class="form-group">
+                                    <label for="setAdminUser">Portal Admin Username</label>
+                                    <input type="text" id="setAdminUser" required>
+                                </div>
+                                <div class="form-group">
+                                    <label for="setAdminPass">New Portal Admin Password (leave blank to keep current)</label>
+                                    <input type="password" id="setAdminPass" placeholder="Min 4 characters">
+                                </div>
+                                <div class="form-group">
+                                    <label for="setApiKey">Kiosk Connection Key (Shared Secret)</label>
+                                    <div class="copy-box">
+                                        <input type="text" id="setApiKey" required>
+                                        <button type="button" class="btn btn-outline btn-sm" onclick="generateRandomKey()">Generate</button>
+                                    </div>
+                                    <div style="font-size:11px; color:#94a3b8; margin-top:4px;">If you change this key, update it in each KioskBiz app's Admin Settings.</div>
+                                </div>
+                                <button type="submit" class="btn btn-green">Save Portal Settings</button>
+                            </form>
+                        </div>
+                    </div>
+                </div>
+            </section>
+        </main>
+    </div>
+
+    <!-- FULL LIVE VIEW MODAL -->
+    <div id="liveModal" class="modal-backdrop hidden">
+        <div class="modal modal-live">
+            <div class="modal-header">
+                <h3>
+                    <span class="live-pill" id="liveModalBadge"><span class="pulse-dot"></span> LIVE VIEW</span>
+                    <span id="liveModalTitle">Kiosk Screen</span>
+                </h3>
+                <div class="toolbar-group">
+                    <button class="btn btn-outline btn-sm" id="btnLivePause" onclick="toggleLivePause()">Pause</button>
+                    <button class="btn btn-outline btn-sm" onclick="downloadLiveSnapshot()">Save Snapshot</button>
+                    <button class="btn btn-outline btn-sm" onclick="toggleLiveFullscreen()">Fullscreen</button>
+                    <button class="btn btn-red btn-sm" onclick="closeLiveModal()">Close</button>
+                </div>
+            </div>
+            <div class="live-layout">
+                <div class="live-stage" id="liveStage">
+                    <div class="live-canvas-wrap">
+                        <img id="liveModalImg" alt="Live kiosk screen" class="hidden">
+                        <div id="liveModalPlaceholder" class="wall-placeholder">
+                            Requesting live screen stream from kiosk...<br>
+                            <small>First frame arrives within 2–4 seconds when kiosk is online.</small>
+                        </div>
+                    </div>
+                    <div class="live-bar">
+                        <span id="liveFrameMeta">Waiting for frame...</span>
+                        <span id="liveUrlFooter" style="color:#93c5fd;"></span>
+                    </div>
+                </div>
+                <aside class="live-sidebar">
+                    <div class="info-section">
+                        <h4>Kiosk Telemetry</h4>
+                        <div class="info-row"><span>Status</span><span id="lvStatus">—</span></div>
+                        <div class="info-row"><span>Machine</span><span id="lvMachine">—</span></div>
+                        <div class="info-row"><span>Hotel</span><span id="lvHotel">—</span></div>
+                        <div class="info-row"><span>Windows User</span><span id="lvUser">—</span></div>
+                        <div class="info-row"><span>Local / Public IP</span><span id="lvIp">—</span></div>
+                        <div class="info-row"><span>Active Tab</span><span id="lvTab">—</span></div>
+                        <div class="info-row"><span>Lockdown</span><span id="lvLockdown">—</span></div>
+                        <div class="info-row"><span>Uptime / RAM</span><span id="lvHealth">—</span></div>
+                    </div>
+
+                    <div class="info-section">
+                        <h4>Send Browser to URL</h4>
+                        <div class="copy-box">
+                            <input type="url" id="txtRemoteNavUrl" placeholder="https://www.google.ca">
+                            <button class="btn btn-primary btn-sm" onclick="sendLiveNavigate()">Go</button>
+                        </div>
+                    </div>
+
+                    <div class="info-section">
+                        <h4>Remote Controls</h4>
+                        <div class="control-grid">
+                            <button class="btn btn-amber btn-sm" onclick="sendLiveCommand('reset_session')">Reset Session</button>
+                            <button class="btn btn-outline btn-sm" onclick="sendLiveCommand('show_screensaver')">Screensaver</button>
+                            <button class="btn btn-primary btn-sm" onclick="openConfigForLiveKiosk()">Edit Config</button>
+                            <button class="btn btn-red btn-sm" onclick="sendLiveCommand('restart_app')">Restart App</button>
+                        </div>
+                        <button class="btn btn-red btn-sm btn-full" style="margin-top:8px;" onclick="sendLiveCommand('restart_pc')">Reboot Computer</button>
+                    </div>
+                </aside>
+            </div>
+        </div>
+    </div>
+
+    <!-- REMOTE CONFIG MODAL -->
+    <div id="configModal" class="modal-backdrop hidden">
+        <div class="modal">
+            <div class="modal-header">
+                <h3 id="cfgModalTitle">Remote Kiosk Configuration</h3>
+                <button class="btn btn-outline btn-sm" onclick="closeConfigModal()">Close</button>
+            </div>
+            <div class="modal-body">
+                <input type="hidden" id="cfgKioskId">
+                <div class="form-group">
+                    <label for="cfgDisplayName">Kiosk Name / Location Label</label>
+                    <input type="text" id="cfgDisplayName" placeholder="e.g. Lobby Kiosk #1">
+                </div>
+                <div class="form-group">
+                    <label for="cfgHotelName">Hotel / Facility Name</label>
+                    <input type="text" id="cfgHotelName">
+                </div>
+                <div class="form-group">
+                    <label for="cfgHomePageUrl">Browser Home Page URL</label>
+                    <input type="url" id="cfgHomePageUrl" placeholder="https://www.google.ca">
+                </div>
+                <div class="form-group">
+                    <label for="cfgIdleTimeout">Screensaver Idle Timeout (Seconds)</label>
+                    <input type="number" id="cfgIdleTimeout" min="15" max="3600" value="240">
+                </div>
+                <label class="checkbox-row">
+                    <input type="checkbox" id="cfgEnableScreensaver">
+                    <span>Enable Kiosk Screensaver &amp; Idle Session Reset</span>
+                </label>
+                <label class="checkbox-row">
+                    <input type="checkbox" id="cfgLockdown">
+                    <span>Enable Full Kiosk Lockdown Mode</span>
+                </label>
+            </div>
+            <div class="modal-footer">
+                <button class="btn btn-outline" onclick="closeConfigModal()">Cancel</button>
+                <button class="btn btn-primary" onclick="submitConfigUpdate()">Push Config to Kiosk</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="toast" class="toast hidden"></div>
+
+    <script src="/app.js"></script>
+</body>
+</html>

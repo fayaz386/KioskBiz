@@ -101,25 +101,38 @@
                         </GroupBox>
 
                         <!-- Central Management Server Sync -->
-                        <GroupBox Header="Central Management Web Portal &amp; Remote Sync" Margin="0,0,0,20">
+                        <GroupBox Header="Central Monitoring Portal &amp; Live View Connection" Margin="0,0,0,20">
                             <Grid Margin="10">
                                 <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="150"/>
+                                    <ColumnDefinition Width="170"/>
                                     <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
                                 </Grid.ColumnDefinitions>
                                 <Grid.RowDefinitions>
                                     <RowDefinition Height="Auto"/>
                                     <RowDefinition Height="Auto"/>
                                     <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
                                 </Grid.RowDefinitions>
 
-                                <CheckBox x:Name="ChkCentralSync" Grid.ColumnSpan="2" Content="Enable Remote Sync &amp; Central Management Heartbeat" FontSize="14" FontWeight="Bold" Margin="0,0,0,10"/>
+                                <CheckBox x:Name="ChkCentralSync" Grid.ColumnSpan="3" Content="Enable Monitoring Portal Sync &amp; Remote Management" FontSize="14" FontWeight="Bold" Foreground="#2980B9" Margin="0,0,0,8"/>
 
-                                <TextBlock Grid.Row="1" Text="Management Server URL:" VerticalAlignment="Center" Margin="0,5"/>
-                                <TextBox x:Name="TxtCentralServerUrl" Grid.Row="1" Grid.Column="1" Height="30" VerticalContentAlignment="Center" Margin="0,5"/>
+                                <TextBlock Grid.Row="1" Text="Kiosk Name / Location:" VerticalAlignment="Center" Margin="0,5"/>
+                                <TextBox x:Name="TxtKioskDisplayName" Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2" Height="30" VerticalContentAlignment="Center" Margin="0,5" ToolTip="Friendly name shown in the monitoring portal (e.g., Lobby Kiosk #1)"/>
 
-                                <TextBlock Grid.Row="2" Text="Kiosk Hardware ID:" VerticalAlignment="Center" Margin="0,5"/>
-                                <TextBox x:Name="TxtKioskId" Grid.Row="2" Grid.Column="1" Height="30" VerticalContentAlignment="Center" IsReadOnly="True" Background="#F0F0F0" Margin="0,5"/>
+                                <TextBlock Grid.Row="2" Text="Monitoring Portal URL:" VerticalAlignment="Center" Margin="0,5"/>
+                                <TextBox x:Name="TxtCentralServerUrl" Grid.Row="2" Grid.Column="1" Height="30" VerticalContentAlignment="Center" Margin="0,5,6,5" ToolTip="e.g. http://localhost:5050 or https://kiosk.yourhotel.com"/>
+                                <Button Grid.Row="2" Grid.Column="2" x:Name="BtnTestCentralConnection" Content="🔌 Test Connection" Click="BtnTestCentralConnection_Click" Height="30" Padding="12,0" Margin="0,5" Background="#2980B9" Foreground="White" FontWeight="Bold" BorderThickness="0" Cursor="Hand"/>
+
+                                <TextBlock Grid.Row="3" Text="Portal Connection Key:" VerticalAlignment="Center" Margin="0,5"/>
+                                <TextBox x:Name="TxtCentralApiKey" Grid.Row="3" Grid.Column="1" Grid.ColumnSpan="2" Height="30" VerticalContentAlignment="Center" Margin="0,5" ToolTip="Must match the Kiosk Connection Key configured on the Monitoring Portal"/>
+
+                                <CheckBox x:Name="ChkAllowLiveView" Grid.Row="4" Grid.ColumnSpan="3" Content="Allow Admin Portal Live Screen View (Streams live screen only when an admin opens Live View)" FontSize="13" Margin="0,8,0,6"/>
+
+                                <TextBlock Grid.Row="5" Text="Kiosk Hardware ID:" VerticalAlignment="Center" Margin="0,5"/>
+                                <TextBox x:Name="TxtKioskId" Grid.Row="5" Grid.Column="1" Grid.ColumnSpan="2" Height="30" VerticalContentAlignment="Center" IsReadOnly="True" Background="#F0F0F0" Margin="0,5"/>
                             </Grid>
                         </GroupBox>
 
@@ -350,12 +363,13 @@
 
                         <GroupBox Header="Windows Auto-Login Setup &amp; Account Helper" Margin="0,0,0,20">
                             <StackPanel Orientation="Vertical" Margin="15">
-                                <Grid Margin="0,0,0,15">
+                                <Grid Margin="0,0,0,10">
                                     <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="160"/>
+                                        <ColumnDefinition Width="195"/>
                                         <ColumnDefinition Width="*"/>
                                     </Grid.ColumnDefinitions>
                                     <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto"/>
                                         <RowDefinition Height="Auto"/>
                                         <RowDefinition Height="Auto"/>
                                     </Grid.RowDefinitions>
@@ -363,19 +377,28 @@
                                     <TextBlock Text="Kiosk Account Username:" VerticalAlignment="Center" Margin="0,5"/>
                                     <TextBox x:Name="TxtAutoLoginUser" Grid.Column="1" Height="30" Text="KioskUser" VerticalContentAlignment="Center" Margin="0,5"/>
 
-                                    <TextBlock Grid.Row="1" Text="Kiosk Account Password:" VerticalAlignment="Center" Margin="0,5"/>
-                                    <PasswordBox x:Name="TxtAutoLoginPass" Grid.Row="1" Grid.Column="1" Height="30" Margin="0,5"/>
+                                    <TextBlock Grid.Row="1" Text="KioskUser Password (Required):" VerticalAlignment="Center" FontWeight="SemiBold" Margin="0,5"/>
+                                    <PasswordBox x:Name="TxtAutoLoginPass" Grid.Row="1" Grid.Column="1" Height="30" VerticalContentAlignment="Center" Margin="0,5"/>
+
+                                    <TextBlock Grid.Row="2" Text="Confirm KioskUser Password:" VerticalAlignment="Center" Margin="0,5"/>
+                                    <PasswordBox x:Name="TxtAutoLoginPassConfirm" Grid.Row="2" Grid.Column="1" Height="30" VerticalContentAlignment="Center" Margin="0,5"/>
                                 </Grid>
 
+                                <TextBlock Text="Blank passwords are NOT allowed. Creating or updating the KioskUser password automatically sets it to NEVER expire so Windows will never prompt to change it."
+                                           Foreground="#C0392B" FontSize="12" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,0,15"/>
+
                                 <WrapPanel Orientation="Horizontal" Margin="0,0,0,5">
+                                    <Button Content="🔑 Set / Update KioskUser Password" Click="BtnUpdateKioskUserPassword_Click" 
+                                            Height="34" Padding="15,0" Margin="0,0,10,10" Background="#16A085" Foreground="White" FontWeight="Bold" BorderThickness="0"/>
+
+                                    <Button Content="👤 Create Windows 'KioskUser' Account" Click="BtnCreateKioskUserAccount_Click" 
+                                            Height="34" Padding="15,0" Margin="0,0,10,10" Background="#2980B9" Foreground="White" FontWeight="Bold" BorderThickness="0"/>
+
                                     <Button Content="⚡ Enable Auto-Login &amp; Auto-Start (1-Click)" Click="BtnApplyAutoLoginDirect_Click" 
                                             Height="34" Padding="15,0" Margin="0,0,10,10" Background="#27AE60" Foreground="White" FontWeight="Bold" BorderThickness="0"/>
                                     
                                     <Button Content="🚀 Create Startup Shortcut Only" Click="BtnCreateStartupShortcut_Click" 
                                             Height="34" Padding="15,0" Margin="0,0,10,10" Background="#8E44AD" Foreground="White" FontWeight="Bold" BorderThickness="0"/>
-
-                                    <Button Content="👤 Create Windows 'KioskUser' Account" Click="BtnCreateKioskUserAccount_Click" 
-                                            Height="34" Padding="15,0" Margin="0,0,10,10" Background="#2980B9" Foreground="White" FontWeight="Bold" BorderThickness="0"/>
 
                                     <Button Content="📄 Export .reg File" Click="BtnGenAutoLoginReg_Click" 
                                             Height="34" Padding="12,0" Margin="0,0,10,10" Background="#34495E" Foreground="White" BorderThickness="0"/>
