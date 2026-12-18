@@ -135,7 +135,7 @@ namespace KioskBiz
             _screenSaverWindow.Show();
         }
 
-        private void ApplyConfiguration()
+        private void ApplyConfiguration(bool navigateHome = true)
         {
             // Apply Hotel Branding & Logo
             TxtHotelName.Text = string.IsNullOrWhiteSpace(_settings.HotelName) 
@@ -175,7 +175,7 @@ namespace KioskBiz
             }
 
             // Apply Browser Settings
-            MainBrowserControl.ApplySettings(_settings);
+            MainBrowserControl.ApplySettings(_settings, navigateHome);
 
             // Apply Allowed Apps to Launcher
             _processSupervisor.SetDriveBlockActive(_settings.BlockDriveAccess);
@@ -194,13 +194,14 @@ namespace KioskBiz
                 ShowInTaskbar = true;
                 _keyboardHook.EnableLockdown(false);
                 TaskbarSecurityHelper.SetTaskbarVisible(true);
+                _processSupervisor.SetLockdownActive(false);
                 _processSupervisor.SetDriveBlockActive(false);
                 DriveSecurityHelper.SetDriveAccessBlocked(false, out _);
                 DriveSecurityHelper.SetExternalBrowserDownloadsBlocked(false);
             }
             else if (_settings.LockdownModeEnabled)
             {
-                // KioskUser account: Enforce full kiosk lockdown, hide taskbar, suppress Windows notifications, and block Save As / downloads
+                // KioskUser account: Enforce full kiosk lockdown, hide taskbar, suppress Windows notifications/OneDrive/error popups, and block Save As / downloads
                 WindowStyle = WindowStyle.None;
                 WindowState = WindowState.Maximized;
                 ResizeMode = ResizeMode.NoResize;
@@ -209,12 +210,11 @@ namespace KioskBiz
                 _keyboardHook.EnableLockdown(true);
                 TaskbarSecurityHelper.SetTaskbarVisible(false);
                 DriveSecurityHelper.SetWindowsNotificationsDisabled(true);
+                DriveSecurityHelper.DisableOneDriveAndErrorPopupsForKioskUser();
                 DriveSecurityHelper.SetExternalBrowserDownloadsBlocked(_settings.BlockBrowserDownloads);
+                _processSupervisor.SetLockdownActive(true);
                 _processSupervisor.SetDriveBlockActive(_settings.BlockDriveAccess);
-                if (_settings.BlockDriveAccess)
-                {
-                    DriveSecurityHelper.SetDriveAccessBlocked(true, out _);
-                }
+                DriveSecurityHelper.SetDriveAccessBlocked(_settings.BlockDriveAccess, out _);
             }
             else
             {
@@ -226,6 +226,7 @@ namespace KioskBiz
                 ShowInTaskbar = true;
                 _keyboardHook.EnableLockdown(false);
                 TaskbarSecurityHelper.SetTaskbarVisible(true);
+                _processSupervisor.SetLockdownActive(false);
                 DriveSecurityHelper.SetExternalBrowserDownloadsBlocked(_settings.BlockBrowserDownloads);
             }
 
@@ -259,6 +260,7 @@ namespace KioskBiz
             {
                 // 1. Close any launched external processes (documents, apps, games, LibreOffice, Acrobat)
                 _processSupervisor.CloseAllTrackedProcesses();
+                DriveSecurityHelper.KillKioskOneDriveProcesses();
 
                 // 1b. Wipe any files left in KioskUser's Downloads folder (never touches Admin CORP account)
                 if (_settings.AutoResetDownloads)
@@ -393,6 +395,24 @@ namespace KioskBiz
                     TaskbarSecurityHelper.SetTaskbarVisible(true);
                     System.Diagnostics.Process.Start("shutdown.exe", "/r /t 0");
                 }
+                else if (action.Equals("auto_detect_apps", StringComparison.OrdinalIgnoreCase))
+                {
+                    var detected = _configService.AutoDetectInstalledApps();
+                    bool addedAny = false;
+                    foreach (var app in detected)
+                    {
+                        if (!_settings.AllowedApps.Exists(a => a.ExecutablePath.Equals(app.ExecutablePath, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            _settings.AllowedApps.Add(app);
+                            addedAny = true;
+                        }
+                    }
+                    if (addedAny)
+                    {
+                        _configService.SaveConfig(_settings);
+                        ApplyConfiguration(navigateHome: false);
+                    }
+                }
             });
         }
 
@@ -419,7 +439,7 @@ namespace KioskBiz
             {
                 _settings = newSettings;
                 _configService.SaveConfig(_settings);
-                ApplyConfiguration();
+                ApplyConfiguration(navigateHome: false);
             });
         }
         #endregion

@@ -182,6 +182,23 @@ try {{
 
     $run = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
     Set-ItemProperty -Path $run -Name 'KioskBiz' -Value ""`""$exe`"""" -Type String
+
+    # Suppress Windows Hard Error modal dialogs (e.g. 'Bad Image 0xc000012f', 'System Error') on unattended kiosks
+    $winCtrl = 'HKLM:\SYSTEM\CurrentControlSet\Control\Windows'
+    if (Test-Path $winCtrl) {{
+        Set-ItemProperty -Path $winCtrl -Name 'ErrorMode' -Value 2 -Type DWord
+    }}
+
+    $wer = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting'
+    if (-not (Test-Path $wer)) {{ New-Item -Path $wer -Force | Out-Null }}
+    Set-ItemProperty -Path $wer -Name 'DontShowUI' -Value 1 -Type DWord
+
+    # Disable OneDrive scheduled tasks belonging to the KioskUser account (leaves Admin/CORP intact)
+    try {{
+        Get-ScheduledTask -TaskName '*OneDrive*' -ErrorAction SilentlyContinue | Where-Object {{
+            $_.Principal.UserId -like ""*$user*""
+        }} | Disable-ScheduledTask -ErrorAction SilentlyContinue | Out-Null
+    }} catch {{ }}
 ";
 
             return RunElevatedPowerShell(script, out errorMessage);
@@ -434,6 +451,12 @@ try {{
 
 [HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Run]
 ""KioskBiz""=""\""{escapedExePath}\""""
+
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Windows]
+""ErrorMode""=dword:00000002
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\Windows Error Reporting]
+""DontShowUI""=dword:00000001
 ";
         }
 

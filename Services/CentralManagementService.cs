@@ -21,10 +21,23 @@ namespace KioskBiz.Services
         public string kioskName { get; set; } = string.Empty;
         public string machineName { get; set; } = Environment.MachineName;
         public string hotelName { get; set; } = string.Empty;
+        public string logoImagePath { get; set; } = string.Empty;
         public string loggedInUser { get; set; } = Environment.UserName;
+        public bool isAdminSession { get; set; }
         public string localIp { get; set; } = string.Empty;
         public bool lockdownEnabled { get; set; }
         public bool blockBrowserDownloads { get; set; } = true;
+        public bool blockDriveAccess { get; set; } = true;
+        public bool blockUsbStorage { get; set; }
+        public bool autoResetDownloads { get; set; } = true;
+        public string designatedPrinterName { get; set; } = string.Empty;
+        public bool showPrintDialog { get; set; } = true;
+        public List<string> installedPrinters { get; set; } = new List<string>();
+        public bool filterEnabled { get; set; } = true;
+        public bool blockAdultContent { get; set; } = true;
+        public List<string> blockedDomains { get; set; } = new List<string>();
+        public List<string> blockedKeywords { get; set; } = new List<string>();
+        public List<AllowedApp> allowedApps { get; set; } = new List<AllowedApp>();
         public bool screenSaverActive { get; set; }
         public bool allowRemoteLiveView { get; set; } = true;
         public int syncIntervalMinutes { get; set; } = 30;
@@ -35,7 +48,7 @@ namespace KioskBiz.Services
         public bool enableScreenSaver { get; set; } = true;
         public int uptimeMinutes { get; set; }
         public int memoryUsageMb { get; set; }
-        public string version { get; set; } = "2.2.0";
+        public string version { get; set; } = "2.3.0";
         public string? screenshotBase64 { get; set; }
     }
 
@@ -380,6 +393,17 @@ namespace KioskBiz.Services
 
                 int intervalMinutes = Math.Clamp(_settings.SyncIntervalMinutes <= 0 ? 30 : _settings.SyncIntervalMinutes, 1, 1440);
 
+                List<string> installedPrinters = new List<string>();
+                try
+                {
+                    var printerSvc = new PrinterService();
+                    installedPrinters = printerSvc.GetInstalledPrinters().Select(p => p.Name).ToList();
+                }
+                catch { }
+
+                bool isAdminSession = DriveSecurityHelper.IsAdminUserLoggedOn();
+                bool usbBlockedActual = UsbSecurityHelper.IsUsbStorageBlocked();
+
                 var payload = new HeartbeatPayload
                 {
                     kioskId = _settings.KioskId,
@@ -388,10 +412,23 @@ namespace KioskBiz.Services
                         : _settings.KioskDisplayName,
                     machineName = Environment.MachineName,
                     hotelName = _settings.HotelName,
+                    logoImagePath = _settings.LogoImagePath ?? string.Empty,
                     loggedInUser = Environment.UserName,
+                    isAdminSession = isAdminSession,
                     localIp = GetLocalIPv4(),
                     lockdownEnabled = _settings.LockdownModeEnabled,
                     blockBrowserDownloads = _settings.BlockBrowserDownloads,
+                    blockDriveAccess = _settings.BlockDriveAccess,
+                    blockUsbStorage = usbBlockedActual || _settings.BlockUsbStorage,
+                    autoResetDownloads = _settings.AutoResetDownloads,
+                    designatedPrinterName = _settings.DesignatedPrinterName ?? string.Empty,
+                    showPrintDialog = _settings.ShowPrintDialog,
+                    installedPrinters = installedPrinters,
+                    filterEnabled = _settings.FilterEnabled,
+                    blockAdultContent = _settings.BlockAdultContent,
+                    blockedDomains = _settings.BlockedDomains ?? new List<string>(),
+                    blockedKeywords = _settings.BlockedKeywords ?? new List<string>(),
+                    allowedApps = _settings.AllowedApps ?? new List<AllowedApp>(),
                     screenSaverActive = _isScreenSaverActive,
                     allowRemoteLiveView = _settings.AllowRemoteLiveView,
                     syncIntervalMinutes = intervalMinutes,
@@ -402,7 +439,7 @@ namespace KioskBiz.Services
                     enableScreenSaver = _settings.EnableScreenSaver,
                     uptimeMinutes = (int)(Environment.TickCount64 / 60000),
                     memoryUsageMb = memoryMb,
-                    version = "2.2.0",
+                    version = "2.3.0",
                     screenshotBase64 = screenshotBase64
                 };
 
@@ -504,6 +541,13 @@ namespace KioskBiz.Services
                     updated = true;
                 }
 
+                if (updateObj.TryGetProperty("allowRemoteLiveView", out var arlv) &&
+                    (arlv.ValueKind == JsonValueKind.True || arlv.ValueKind == JsonValueKind.False))
+                {
+                    _settings.AllowRemoteLiveView = arlv.GetBoolean();
+                    updated = true;
+                }
+
                 if (updateObj.TryGetProperty("kioskDisplayName", out var kn) && !string.IsNullOrWhiteSpace(kn.GetString()))
                 {
                     _settings.KioskDisplayName = kn.GetString()!.Trim();
@@ -513,6 +557,18 @@ namespace KioskBiz.Services
                 if (updateObj.TryGetProperty("hotelName", out var hn) && !string.IsNullOrWhiteSpace(hn.GetString()))
                 {
                     _settings.HotelName = hn.GetString()!.Trim();
+                    updated = true;
+                }
+
+                if (updateObj.TryGetProperty("logoImagePath", out var lip) && lip.ValueKind == JsonValueKind.String)
+                {
+                    _settings.LogoImagePath = (lip.GetString() ?? string.Empty).Trim();
+                    updated = true;
+                }
+
+                if (updateObj.TryGetProperty("adminPassword", out var ap) && !string.IsNullOrWhiteSpace(ap.GetString()))
+                {
+                    _settings.AdminPassword = ap.GetString()!.Trim();
                     updated = true;
                 }
 
@@ -536,6 +592,41 @@ namespace KioskBiz.Services
                     updated = true;
                 }
 
+                if (updateObj.TryGetProperty("blockDriveAccess", out var bda) &&
+                    (bda.ValueKind == JsonValueKind.True || bda.ValueKind == JsonValueKind.False))
+                {
+                    _settings.BlockDriveAccess = bda.GetBoolean();
+                    updated = true;
+                }
+
+                if (updateObj.TryGetProperty("blockUsbStorage", out var bus) &&
+                    (bus.ValueKind == JsonValueKind.True || bus.ValueKind == JsonValueKind.False))
+                {
+                    _settings.BlockUsbStorage = bus.GetBoolean();
+                    UsbSecurityHelper.SetUsbStorageBlocked(_settings.BlockUsbStorage, out _);
+                    updated = true;
+                }
+
+                if (updateObj.TryGetProperty("autoResetDownloads", out var ard) &&
+                    (ard.ValueKind == JsonValueKind.True || ard.ValueKind == JsonValueKind.False))
+                {
+                    _settings.AutoResetDownloads = ard.GetBoolean();
+                    updated = true;
+                }
+
+                if (updateObj.TryGetProperty("designatedPrinterName", out var dpn) && dpn.ValueKind == JsonValueKind.String)
+                {
+                    _settings.DesignatedPrinterName = (dpn.GetString() ?? string.Empty).Trim();
+                    updated = true;
+                }
+
+                if (updateObj.TryGetProperty("showPrintDialog", out var spd) &&
+                    (spd.ValueKind == JsonValueKind.True || spd.ValueKind == JsonValueKind.False))
+                {
+                    _settings.ShowPrintDialog = spd.GetBoolean();
+                    updated = true;
+                }
+
                 if (updateObj.TryGetProperty("enableScreenSaver", out var ess) &&
                     (ess.ValueKind == JsonValueKind.True || ess.ValueKind == JsonValueKind.False))
                 {
@@ -550,11 +641,31 @@ namespace KioskBiz.Services
                     updated = true;
                 }
 
+                if (updateObj.TryGetProperty("filterEnabled", out var fe) &&
+                    (fe.ValueKind == JsonValueKind.True || fe.ValueKind == JsonValueKind.False))
+                {
+                    _settings.FilterEnabled = fe.GetBoolean();
+                    updated = true;
+                }
+
+                if (updateObj.TryGetProperty("blockAdultContent", out var bac) &&
+                    (bac.ValueKind == JsonValueKind.True || bac.ValueKind == JsonValueKind.False))
+                {
+                    _settings.BlockAdultContent = bac.GetBoolean();
+                    updated = true;
+                }
+
                 if (updateObj.TryGetProperty("allowedApps", out var aa) && aa.ValueKind == JsonValueKind.Array)
                 {
-                    var appsList = JsonSerializer.Deserialize<List<AllowedApp>>(aa.GetRawText());
-                    if (appsList != null && appsList.Count > 0)
+                    var deserializeOpts = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
+                    var appsList = JsonSerializer.Deserialize<List<AllowedApp>>(aa.GetRawText(), deserializeOpts);
+                    if (appsList != null)
                     {
+                        foreach (var a in appsList)
+                        {
+                            if (string.IsNullOrWhiteSpace(a.Id)) a.Id = Guid.NewGuid().ToString();
+                            if (string.IsNullOrWhiteSpace(a.Category)) a.Category = "General";
+                        }
                         _settings.AllowedApps = appsList;
                         updated = true;
                     }
@@ -565,13 +676,11 @@ namespace KioskBiz.Services
                     var domains = new List<string>();
                     foreach (var elem in bd.EnumerateArray())
                     {
-                        if (elem.GetString() is string s) domains.Add(s);
+                        string? s = elem.GetString()?.Trim().ToLowerInvariant();
+                        if (!string.IsNullOrWhiteSpace(s) && !domains.Contains(s)) domains.Add(s);
                     }
-                    if (domains.Count > 0)
-                    {
-                        _settings.BlockedDomains = domains;
-                        updated = true;
-                    }
+                    _settings.BlockedDomains = domains;
+                    updated = true;
                 }
 
                 if (updateObj.TryGetProperty("blockedKeywords", out var bk) && bk.ValueKind == JsonValueKind.Array)
@@ -579,13 +688,11 @@ namespace KioskBiz.Services
                     var keywords = new List<string>();
                     foreach (var elem in bk.EnumerateArray())
                     {
-                        if (elem.GetString() is string s) keywords.Add(s);
+                        string? s = elem.GetString()?.Trim().ToLowerInvariant();
+                        if (!string.IsNullOrWhiteSpace(s) && !keywords.Contains(s)) keywords.Add(s);
                     }
-                    if (keywords.Count > 0)
-                    {
-                        _settings.BlockedKeywords = keywords;
-                        updated = true;
-                    }
+                    _settings.BlockedKeywords = keywords;
+                    updated = true;
                 }
 
                 if (updated)

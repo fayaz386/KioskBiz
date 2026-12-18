@@ -513,11 +513,24 @@ const server = http.createServer(async (req, res) => {
                     locationNote: existing.info.locationNote || '',
                     machineName: payload.machineName || payload.MachineName || existing.info.machineName || 'Unknown PC',
                     hotelName: payload.hotelName || payload.HotelName || existing.info.hotelName || 'Hotel Business Centre',
+                    logoImagePath: typeof payload.logoImagePath === 'string' ? payload.logoImagePath : (existing.info.logoImagePath || 'Assets/hotel_logo.png'),
                     loggedInUser: payload.loggedInUser || existing.info.loggedInUser || '',
+                    isAdminSession: payload.isAdminSession ?? existing.info.isAdminSession ?? false,
                     localIp: payload.localIp || existing.info.localIp || '',
                     ipAddress: remoteIp,
                     lockdownEnabled: payload.lockdownEnabled ?? payload.LockdownEnabled ?? false,
                     blockBrowserDownloads: payload.blockBrowserDownloads ?? existing.info.blockBrowserDownloads ?? true,
+                    blockDriveAccess: payload.blockDriveAccess ?? existing.info.blockDriveAccess ?? true,
+                    blockUsbStorage: payload.blockUsbStorage ?? existing.info.blockUsbStorage ?? false,
+                    autoResetDownloads: payload.autoResetDownloads ?? existing.info.autoResetDownloads ?? true,
+                    designatedPrinterName: typeof payload.designatedPrinterName === 'string' ? payload.designatedPrinterName : (existing.info.designatedPrinterName || ''),
+                    showPrintDialog: payload.showPrintDialog ?? existing.info.showPrintDialog ?? true,
+                    installedPrinters: Array.isArray(payload.installedPrinters) ? payload.installedPrinters : (existing.info.installedPrinters || []),
+                    filterEnabled: payload.filterEnabled ?? existing.info.filterEnabled ?? true,
+                    blockAdultContent: payload.blockAdultContent ?? existing.info.blockAdultContent ?? true,
+                    blockedDomains: Array.isArray(payload.blockedDomains) ? payload.blockedDomains : (existing.info.blockedDomains || []),
+                    blockedKeywords: Array.isArray(payload.blockedKeywords) ? payload.blockedKeywords : (existing.info.blockedKeywords || []),
+                    allowedApps: Array.isArray(payload.allowedApps) ? payload.allowedApps : (existing.info.allowedApps || []),
                     screenSaverActive: payload.screenSaverActive ?? false,
                     allowRemoteLiveView: payload.allowRemoteLiveView ?? true,
                     syncIntervalMinutes,
@@ -866,15 +879,49 @@ const server = http.createServer(async (req, res) => {
                     return sendJson(res, 400, { success: false, error: 'kioskId and configUpdate are required' });
                 }
 
+                // Helper to optimistically reflect pushed settings in portal metadata (never persisting adminPassword)
+                const applyToKioskInfo = (info, cfg, isBulk) => {
+                    if (!isBulk && typeof cfg.kioskDisplayName === 'string' && cfg.kioskDisplayName.trim()) {
+                        info.customLabel = cfg.kioskDisplayName.trim();
+                        info.kioskName = cfg.kioskDisplayName.trim();
+                    }
+                    if (typeof cfg.hotelName === 'string' && cfg.hotelName.trim()) info.hotelName = cfg.hotelName.trim();
+                    if (typeof cfg.logoImagePath === 'string') info.logoImagePath = cfg.logoImagePath.trim();
+                    if (typeof cfg.homePageUrl === 'string' && cfg.homePageUrl.trim()) info.homePageUrl = cfg.homePageUrl.trim();
+                    if (typeof cfg.syncIntervalMinutes === 'number' && cfg.syncIntervalMinutes >= 1) info.syncIntervalMinutes = cfg.syncIntervalMinutes;
+                    if (typeof cfg.allowRemoteLiveView === 'boolean') info.allowRemoteLiveView = cfg.allowRemoteLiveView;
+                    if (typeof cfg.idleTimeoutSeconds === 'number' && cfg.idleTimeoutSeconds >= 15) info.idleTimeoutSeconds = cfg.idleTimeoutSeconds;
+                    if (typeof cfg.enableScreenSaver === 'boolean') info.enableScreenSaver = cfg.enableScreenSaver;
+                    if (typeof cfg.lockdownModeEnabled === 'boolean') info.lockdownEnabled = cfg.lockdownModeEnabled;
+                    if (typeof cfg.blockBrowserDownloads === 'boolean') info.blockBrowserDownloads = cfg.blockBrowserDownloads;
+                    if (typeof cfg.blockDriveAccess === 'boolean') info.blockDriveAccess = cfg.blockDriveAccess;
+                    if (typeof cfg.blockUsbStorage === 'boolean') info.blockUsbStorage = cfg.blockUsbStorage;
+                    if (typeof cfg.autoResetDownloads === 'boolean') info.autoResetDownloads = cfg.autoResetDownloads;
+                    if (!isBulk && typeof cfg.designatedPrinterName === 'string') info.designatedPrinterName = cfg.designatedPrinterName.trim();
+                    if (typeof cfg.showPrintDialog === 'boolean') info.showPrintDialog = cfg.showPrintDialog;
+                    if (typeof cfg.filterEnabled === 'boolean') info.filterEnabled = cfg.filterEnabled;
+                    if (typeof cfg.blockAdultContent === 'boolean') info.blockAdultContent = cfg.blockAdultContent;
+                    if (Array.isArray(cfg.blockedDomains)) info.blockedDomains = cfg.blockedDomains;
+                    if (Array.isArray(cfg.blockedKeywords)) info.blockedKeywords = cfg.blockedKeywords;
+                    if (Array.isArray(cfg.allowedApps)) info.allowedApps = cfg.allowedApps;
+                };
+
                 let deliveredInstantly = 0;
                 if (kioskId === 'ALL') {
+                    // For fleet-wide pushes, never overwrite individual kiosk names or local printer names
+                    const bulkCfg = { ...configUpdate };
+                    delete bulkCfg.kioskDisplayName;
+                    delete bulkCfg.designatedPrinterName;
+
                     for (const [id, data] of kiosks.entries()) {
-                        if (pushSseToKiosk(id, 'config', configUpdate)) {
+                        if (pushSseToKiosk(id, 'config', bulkCfg)) {
                             deliveredInstantly++;
                         } else {
-                            data.queuedConfig = { ...(data.queuedConfig || {}), ...configUpdate };
+                            data.queuedConfig = { ...(data.queuedConfig || {}), ...bulkCfg };
                         }
+                        applyToKioskInfo(data.info, bulkCfg, true);
                     }
+                    scheduleSaveKiosks();
                     logEvent('config', 'ALL KIOSKS', `Pushed remote configuration update to all kiosks (${deliveredInstantly} instant).`);
                 } else {
                     const kiosk = kiosks.get(kioskId);
@@ -884,10 +931,8 @@ const server = http.createServer(async (req, res) => {
                     } else {
                         kiosk.queuedConfig = { ...(kiosk.queuedConfig || {}), ...configUpdate };
                     }
-                    if (configUpdate.kioskDisplayName) {
-                        kiosk.info.customLabel = configUpdate.kioskDisplayName;
-                        scheduleSaveKiosks();
-                    }
+                    applyToKioskInfo(kiosk.info, configUpdate, false);
+                    scheduleSaveKiosks();
                     const label = kiosk.info.customLabel || kiosk.info.kioskName || kiosk.info.machineName;
                     logEvent('config', label, `${deliveredInstantly ? 'Applied' : 'Queued'} remote configuration update.`);
                 }

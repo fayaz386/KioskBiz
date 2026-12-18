@@ -1,6 +1,9 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Security.Principal;
+using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.Win32;
 
 namespace KioskBiz.Services
@@ -9,6 +12,7 @@ namespace KioskBiz.Services
     {
         private const string ExplorerPoliciesKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer";
         private const string Comdlg32PoliciesKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Comdlg32";
+        private static int _oneDriveTasksCleaned = 0;
 
         public static bool IsAdminUserLoggedOn()
         {
@@ -210,6 +214,170 @@ namespace KioskBiz.Services
                 foreach (string dir in Directory.GetDirectories(downloadsDir))
                 {
                     try { Directory.Delete(dir, recursive: true); } catch { }
+                }
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// Stops OneDrive auto-start, scheduled update tasks, and Windows Error Reporting UI for KioskUser.
+        /// Never modifies Administrator (CORP) accounts.
+        /// </summary>
+        public static void DisableOneDriveAndErrorPopupsForKioskUser()
+        {
+            if (IsAdminUserLoggedOn()) return;
+
+            // 1. Remove OneDrive & OneDriveSetup from HKCU Run / RunOnce so it never launches at login
+            string[] runKeyPaths = new[]
+            {
+                @"Software\Microsoft\Windows\CurrentVersion\Run",
+                @"Software\Microsoft\Windows\CurrentVersion\RunOnce"
+            };
+
+            foreach (string runPath in runKeyPaths)
+            {
+                try
+                {
+                    using (RegistryKey? key = Registry.CurrentUser.OpenSubKey(runPath, writable: true))
+                    {
+                        if (key == null) continue;
+                        foreach (string valueName in key.GetValueNames())
+                        {
+                            if (valueName.IndexOf("OneDrive", StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                try { key.DeleteValue(valueName, false); } catch { }
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            // 2. Disable personal OneDrive sync prompts & Windows Error Reporting modal UI for KioskUser
+            try
+            {
+                using (RegistryKey? odKey = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\OneDrive"))
+                {
+                    odKey?.SetValue("DisablePersonalSync", 1, RegistryValueKind.DWord);
+                }
+            }
+            catch { }
+
+            try
+            {
+                using (RegistryKey? werKey = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\Windows Error Reporting"))
+                {
+                    werKey?.SetValue("DontShowUI", 1, RegistryValueKind.DWord);
+                    werKey?.SetValue("Disabled", 1, RegistryValueKind.DWord);
+                }
+            }
+            catch { }
+
+            // 3. Terminate any running OneDrive processes in KioskUser's session
+            KillKioskOneDriveProcesses();
+
+            // 4. Disable & delete KioskUser's per-user OneDrive scheduled update/reporting tasks asynchronously (once per session)
+            if (Interlocked.Exchange(ref _oneDriveTasksCleaned, 1) == 0)
+            {
+                Task.Run(() => DisablePerUserOneDriveScheduledTasks());
+            }
+        }
+
+        public static void KillKioskOneDriveProcesses()
+        {
+            if (IsAdminUserLoggedOn()) return;
+
+            int currentSessionId = -1;
+            try { currentSessionId = Process.GetCurrentProcess().SessionId; } catch { }
+
+            string[] oneDriveProcs = new[] { "OneDrive", "OneDriveSetup", "OneDriveStandaloneUpdater" };
+            foreach (string procName in oneDriveProcs)
+            {
+                try
+                {
+                    foreach (Process proc in Process.GetProcessesByName(procName))
+                    {
+                        try
+                        {
+                            if (!proc.HasExited && (currentSessionId < 0 || proc.SessionId == currentSessionId))
+                            {
+                                proc.Kill(entireProcessTree: true);
+                            }
+                        }
+                        catch { }
+                        finally
+                        {
+                            try { proc.Dispose(); } catch { }
+                        }
+                    }
+                }
+                catch { }
+            }
+        }
+
+        private static void DisablePerUserOneDriveScheduledTasks()
+        {
+            try
+            {
+                var queryInfo = new ProcessStartInfo
+                {
+                    FileName = "schtasks.exe",
+                    Arguments = "/Query /FO CSV /NH",
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true
+                };
+
+                string output;
+                using (var proc = Process.Start(queryInfo))
+                {
+                    if (proc == null) return;
+                    output = proc.StandardOutput.ReadToEnd();
+                    proc.WaitForExit(10000);
+                }
+
+                if (string.IsNullOrWhiteSpace(output)) return;
+
+                var seenTasks = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                using (var reader = new StringReader(output))
+                {
+                    string? line;
+                    while ((line = reader.ReadLine()) != null)
+                    {
+                        if (line.IndexOf("OneDrive", StringComparison.OrdinalIgnoreCase) < 0) continue;
+
+                        // CSV first column is the task name wrapped in double quotes
+                        int firstComma = line.IndexOf(',');
+                        if (firstComma <= 0) continue;
+
+                        string taskName = line.Substring(0, firstComma).Trim().Trim('"');
+                        if (string.IsNullOrWhiteSpace(taskName)) continue;
+                        if (taskName.IndexOf("OneDrive", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                        if (!seenTasks.Add(taskName)) continue;
+
+                        string escapedName = taskName.Replace("\"", "\\\"");
+                        RunSchtasksSilent($"/Change /TN \"{escapedName}\" /DISABLE");
+                        RunSchtasksSilent($"/Delete /TN \"{escapedName}\" /F");
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static void RunSchtasksSilent(string arguments)
+        {
+            try
+            {
+                using (var proc = Process.Start(new ProcessStartInfo
+                {
+                    FileName = "schtasks.exe",
+                    Arguments = arguments,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                }))
+                {
+                    proc?.WaitForExit(5000);
                 }
             }
             catch { }

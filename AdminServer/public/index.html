@@ -321,51 +321,184 @@
         </div>
     </div>
 
-    <!-- REMOTE CONFIG MODAL -->
+    <!-- REMOTE CONFIG MODAL (FULL PER-KIOSK SETTINGS) -->
     <div id="configModal" class="modal-backdrop hidden">
-        <div class="modal">
+        <div class="modal modal-config">
             <div class="modal-header">
                 <h3 id="cfgModalTitle">Remote Kiosk Configuration</h3>
                 <button class="btn btn-outline btn-sm" onclick="closeConfigModal()">Close</button>
             </div>
+            <div class="cfg-tabs">
+                <button type="button" class="cfg-tab active" data-cfgtab="general" onclick="switchConfigTab('general')">General &amp; Branding</button>
+                <button type="button" class="cfg-tab" data-cfgtab="security" onclick="switchConfigTab('security')">Security &amp; Lockdown</button>
+                <button type="button" class="cfg-tab" data-cfgtab="printer" onclick="switchConfigTab('printer')">Printer</button>
+                <button type="button" class="cfg-tab" data-cfgtab="filter" onclick="switchConfigTab('filter')">Web Filtering</button>
+                <button type="button" class="cfg-tab" data-cfgtab="apps" onclick="switchConfigTab('apps')">Allowed Apps</button>
+            </div>
             <div class="modal-body">
                 <input type="hidden" id="cfgKioskId">
-                <div class="form-group">
-                    <label for="cfgDisplayName">Kiosk Name / Location Label</label>
-                    <input type="text" id="cfgDisplayName" placeholder="e.g. Lobby Kiosk #1">
+
+                <!-- Tab 1: General & Branding -->
+                <div id="cfgtab-general" class="cfg-panel">
+                    <div class="cfg-grid-2">
+                        <div class="form-group">
+                            <label for="cfgDisplayName">Kiosk Name / Location Label</label>
+                            <input type="text" id="cfgDisplayName" placeholder="e.g. Lobby Kiosk #1">
+                        </div>
+                        <div class="form-group">
+                            <label for="cfgHotelName">Hotel / Facility Name</label>
+                            <input type="text" id="cfgHotelName">
+                        </div>
+                    </div>
+                    <div class="form-group">
+                        <label for="cfgHomePageUrl">Browser Home Page URL</label>
+                        <input type="url" id="cfgHomePageUrl" placeholder="https://www.google.ca">
+                    </div>
+                    <div class="form-group">
+                        <label for="cfgLogoPath">Hotel Logo Image Path (on Kiosk PC)</label>
+                        <input type="text" id="cfgLogoPath" placeholder="Assets/hotel_logo.png">
+                    </div>
+                    <div class="cfg-grid-2">
+                        <div class="form-group">
+                            <label for="cfgSyncInterval">Portal Check-In &amp; Snapshot Interval (Minutes)</label>
+                            <input type="number" id="cfgSyncInterval" min="1" max="1440" value="30">
+                        </div>
+                        <div class="form-group">
+                            <label for="cfgIdleTimeout">Screensaver Idle Timeout (Seconds)</label>
+                            <input type="number" id="cfgIdleTimeout" min="15" max="3600" value="240">
+                        </div>
+                    </div>
+                    <label class="checkbox-row">
+                        <input type="checkbox" id="cfgEnableScreensaver">
+                        <span>Enable Kiosk Screensaver &amp; Idle Session Reset</span>
+                    </label>
+                    <label class="checkbox-row">
+                        <input type="checkbox" id="cfgAllowLiveView">
+                        <span>Allow Remote Live View &amp; Periodic Screen Snapshots</span>
+                    </label>
+                    <div class="cfg-divider"></div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label for="cfgAdminPassword">Change Local Kiosk Admin Password (optional — leave blank to keep current)</label>
+                        <input type="password" id="cfgAdminPassword" placeholder="Enter new local Admin Settings password" autocomplete="new-password">
+                    </div>
                 </div>
-                <div class="form-group">
-                    <label for="cfgHotelName">Hotel / Facility Name</label>
-                    <input type="text" id="cfgHotelName">
+
+                <!-- Tab 2: Security & Lockdown -->
+                <div id="cfgtab-security" class="cfg-panel hidden">
+                    <div class="cfg-box">
+                        <label class="checkbox-row" style="margin-bottom:4px;">
+                            <input type="checkbox" id="cfgLockdown">
+                            <span><strong>Enable Full Kiosk Lockdown Mode</strong></span>
+                        </label>
+                        <div class="cfg-help">Hides taskbar, enforces full screen, suppresses Windows keys / Alt+Tab / Alt+F4 / notifications / OneDrive popups when running as KioskUser.</div>
+                    </div>
+
+                    <div class="cfg-box">
+                        <label class="checkbox-row" style="margin-bottom:4px;">
+                            <input type="checkbox" id="cfgBlockDownloads">
+                            <span><strong>Block All Browser Downloads (WebView2, Chrome &amp; Edge)</strong></span>
+                        </label>
+                        <div class="cfg-help">Cancels download attempts in KioskBiz and sets Chrome/Edge download restriction policies for KioskUser.</div>
+                    </div>
+
+                    <div class="cfg-box">
+                        <label class="checkbox-row" style="margin-bottom:4px;">
+                            <input type="checkbox" id="cfgAutoResetDownloads">
+                            <span><strong>Auto-Wipe KioskUser Downloads Folder on Session Reset</strong></span>
+                        </label>
+                        <div class="cfg-help">Automatically clears leftover guest files from KioskUser's Downloads folder on idle reset or Clear Session (never touches Admin/CORP).</div>
+                    </div>
+
+                    <div class="cfg-box">
+                        <label class="checkbox-row" style="margin-bottom:4px;">
+                            <input type="checkbox" id="cfgBlockDriveAccess">
+                            <span><strong>Block Access to Local &amp; Network Drives (C:, D:, Save As, file://)</strong></span>
+                        </label>
+                        <div class="cfg-help">Hides drives in Windows file dialogs, intercepts Save As dialogs, and blocks local/network file URLs in the browser.</div>
+                    </div>
+
+                    <div class="cfg-box">
+                        <label class="checkbox-row" style="margin-bottom:4px;">
+                            <input type="checkbox" id="cfgBlockUsbStorage">
+                            <span><strong>Block USB Mass Storage Drives (Flash Drives)</strong></span>
+                        </label>
+                        <div class="cfg-help" id="cfgUsbHelp">Blocks USB storage drives while keeping keyboards, mice, and printers working. Note: Modifying Windows USBSTOR requires Administrator privileges on the kiosk PC.</div>
+                    </div>
                 </div>
-                <div class="form-group">
-                    <label for="cfgHomePageUrl">Browser Home Page URL</label>
-                    <input type="url" id="cfgHomePageUrl" placeholder="https://www.google.ca">
+
+                <!-- Tab 3: Printer -->
+                <div id="cfgtab-printer" class="cfg-panel hidden">
+                    <div class="form-group">
+                        <label for="cfgPrinterSelect">Designated Business Centre Printer</label>
+                        <select id="cfgPrinterSelect">
+                            <option value="">(Use Windows System Default Printer)</option>
+                        </select>
+                        <div class="cfg-help" id="cfgPrinterHelp" style="margin-top:6px;">Printers reported by this kiosk PC appear automatically in the list above.</div>
+                    </div>
+                    <div class="form-group">
+                        <label for="cfgPrinterCustom">Or Enter Exact Printer Name Manually (optional override)</label>
+                        <input type="text" id="cfgPrinterCustom" placeholder="Leave blank to use selection above">
+                    </div>
+                    <label class="checkbox-row">
+                        <input type="checkbox" id="cfgShowPrintDialog">
+                        <span>Show Windows Print Dialog to Guests (allows selecting pages &amp; color)</span>
+                    </label>
                 </div>
-                <div class="form-group">
-                    <label for="cfgSyncInterval">Portal Check-In &amp; Screen Update Interval (Minutes)</label>
-                    <input type="number" id="cfgSyncInterval" min="1" max="1440" value="30">
+
+                <!-- Tab 4: Web Filtering -->
+                <div id="cfgtab-filter" class="cfg-panel hidden">
+                    <label class="checkbox-row">
+                        <input type="checkbox" id="cfgFilterEnabled">
+                        <span><strong>Enable Web Content Filtering</strong></span>
+                    </label>
+                    <label class="checkbox-row">
+                        <input type="checkbox" id="cfgBlockAdult">
+                        <span>Block Adult, Pornography &amp; Gambling Content</span>
+                    </label>
+                    <div class="cfg-grid-2" style="margin-top:14px;">
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label for="cfgBlockedDomains">Blocked Domains (one per line)</label>
+                            <textarea id="cfgBlockedDomains" rows="10" placeholder="gambling.com&#10;casino.com&#10;poker.com"></textarea>
+                        </div>
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label for="cfgBlockedKeywords">Blocked URL Keywords (one per line)</label>
+                            <textarea id="cfgBlockedKeywords" rows="10" placeholder="xxx&#10;porn&#10;torrent"></textarea>
+                        </div>
+                    </div>
                 </div>
-                <div class="form-group">
-                    <label for="cfgIdleTimeout">Screensaver Idle Timeout (Seconds)</label>
-                    <input type="number" id="cfgIdleTimeout" min="15" max="3600" value="240">
+
+                <!-- Tab 5: Allowed Apps -->
+                <div id="cfgtab-apps" class="cfg-panel hidden">
+                    <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:12px; flex-wrap:wrap;">
+                        <div class="cfg-help" style="margin:0;">Enable, disable, add, or remove applications &amp; web shortcuts shown on the kiosk's Applications tab.</div>
+                        <button type="button" class="btn btn-outline btn-sm" onclick="triggerRemoteAutoDetectApps()">🔍 Auto-Detect Installed Apps on Kiosk</button>
+                    </div>
+
+                    <div class="cfg-apps-list" id="cfgAppsList"></div>
+
+                    <div class="cfg-box" style="margin-top:14px;">
+                        <div style="font-size:12px; font-weight:700; color:#cbd5e1; margin-bottom:8px;">+ Add Application or Web Shortcut</div>
+                        <div class="cfg-add-app-grid">
+                            <input type="text" id="cfgNewAppName" placeholder="App Name (e.g. LibreOffice Writer)">
+                            <input type="text" id="cfgNewAppPath" placeholder="Executable Path or https:// URL">
+                            <select id="cfgNewAppCategory">
+                                <option value="Office & Documents">Office &amp; Documents</option>
+                                <option value="Games">Games</option>
+                                <option value="Utilities">Utilities</option>
+                                <option value="Web">Web</option>
+                                <option value="General">General</option>
+                            </select>
+                            <button type="button" class="btn btn-green btn-sm" onclick="addConfigAppRow()">+ Add</button>
+                        </div>
+                    </div>
                 </div>
-                <label class="checkbox-row">
-                    <input type="checkbox" id="cfgEnableScreensaver">
-                    <span>Enable Kiosk Screensaver &amp; Idle Session Reset</span>
-                </label>
-                <label class="checkbox-row">
-                    <input type="checkbox" id="cfgBlockDownloads">
-                    <span>Block All Browser Downloads (WebView2, Chrome &amp; Edge)</span>
-                </label>
-                <label class="checkbox-row">
-                    <input type="checkbox" id="cfgLockdown">
-                    <span>Enable Full Kiosk Lockdown Mode</span>
-                </label>
             </div>
-            <div class="modal-footer">
-                <button class="btn btn-outline" onclick="closeConfigModal()">Cancel</button>
-                <button class="btn btn-primary" onclick="submitConfigUpdate()">Push Config to Kiosk</button>
+            <div class="modal-footer" style="justify-content:space-between;">
+                <button class="btn btn-amber btn-sm" onclick="submitConfigUpdate(true)" title="Applies these settings to all kiosks while keeping each kiosk's own name and printer">Push to ALL Kiosks</button>
+                <div style="display:flex; gap:10px;">
+                    <button class="btn btn-outline" onclick="closeConfigModal()">Cancel</button>
+                    <button class="btn btn-primary" onclick="submitConfigUpdate(false)">Push Config to This Kiosk</button>
+                </div>
             </div>
         </div>
     </div>

@@ -35,6 +35,9 @@ namespace KioskBiz.Services
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         private static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
         [DllImport("user32.dll")]
         private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
 
@@ -43,10 +46,13 @@ namespace KioskBiz.Services
         private const int SW_MAXIMIZE = 3;
         private const int SW_RESTORE = 9;
         private const uint WM_CLOSE = 0x0010;
+        private const uint WM_COMMAND = 0x0111;
+        private const int IDOK = 1;
 
         private readonly ConcurrentBag<int> _trackedProcessIds = new ConcurrentBag<int>();
         private CancellationTokenSource? _watcherCts;
         private bool _isDriveBlockActive = true;
+        private bool _isLockdownActive = false;
         private bool _isPaused = false;
 
         public ProcessSupervisor()
@@ -57,6 +63,11 @@ namespace KioskBiz.Services
         public void SetDriveBlockActive(bool active)
         {
             _isDriveBlockActive = active;
+        }
+
+        public void SetLockdownActive(bool active)
+        {
+            _isLockdownActive = active;
         }
 
         public void PauseWatcher(bool pause)
@@ -264,6 +275,30 @@ namespace KioskBiz.Services
                                         titleLower == "save document as")
                                     {
                                         SendMessage(hWnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+                                    }
+                                }
+
+                                // Kiosk Lockdown: Auto-dismiss OneDrive popups and Windows Bad Image / System Error dialogs
+                                if (_isLockdownActive)
+                                {
+                                    bool isOneDrivePopup = titleLower.Contains("onedrive");
+                                    bool isSystemErrorDialog = titleLower.EndsWith(" - bad image") ||
+                                                               titleLower.Contains("bad image") ||
+                                                               titleLower.EndsWith(" - system error") ||
+                                                               titleLower.EndsWith(" - application error") ||
+                                                               titleLower.EndsWith(" - entry point not found") ||
+                                                               titleLower.EndsWith(" - ordinal not found") ||
+                                                               titleLower.Contains("has stopped working");
+
+                                    if (isOneDrivePopup || isSystemErrorDialog)
+                                    {
+                                        PostMessage(hWnd, WM_COMMAND, new IntPtr(IDOK), IntPtr.Zero);
+                                        PostMessage(hWnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+
+                                        if (isOneDrivePopup)
+                                        {
+                                            DriveSecurityHelper.KillKioskOneDriveProcesses();
+                                        }
                                     }
                                 }
                             }

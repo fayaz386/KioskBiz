@@ -699,19 +699,179 @@ async function deleteKiosk(kioskId) {
     }
 }
 
+let cfgAppsDraft = [];
+
+function switchConfigTab(tabName) {
+    document.querySelectorAll('.cfg-tab').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.cfgtab === tabName);
+    });
+    ['general', 'security', 'printer', 'filter', 'apps'].forEach(name => {
+        const el = document.getElementById(`cfgtab-${name}`);
+        if (el) el.classList.toggle('hidden', name !== tabName);
+    });
+}
+
+function renderConfigAppsList() {
+    const wrap = document.getElementById('cfgAppsList');
+    if (!cfgAppsDraft.length) {
+        wrap.innerHTML = '<div class="cfg-box" style="text-align:center; color:#94a3b8;">No applications configured yet. Add one below or click Auto-Detect.</div>';
+        return;
+    }
+
+    const categories = ['Office & Documents', 'Games', 'Utilities', 'Web', 'General'];
+    wrap.innerHTML = cfgAppsDraft.map((app, idx) => {
+        const curCat = app.category || app.Category || 'General';
+        const catList = categories.includes(curCat) ? categories : [...categories, curCat];
+        const catOptions = catList.map(c => `<option value="${escapeHtml(c)}" ${c === curCat ? 'selected' : ''}>${escapeHtml(c)}</option>`).join('');
+        const enabled = (app.isEnabled ?? app.IsEnabled) !== false;
+        const name = app.name ?? app.Name ?? '';
+        const exePath = app.executablePath ?? app.ExecutablePath ?? '';
+
+        return `<div class="cfg-app-row">
+            <input type="checkbox" ${enabled ? 'checked' : ''} onchange="cfgAppsDraft[${idx}].isEnabled = this.checked" title="Enable / Disable app">
+            <input type="text" value="${escapeHtml(name)}" oninput="cfgAppsDraft[${idx}].name = this.value" placeholder="App Name">
+            <input type="text" value="${escapeHtml(exePath)}" oninput="cfgAppsDraft[${idx}].executablePath = this.value" placeholder="Path or URL">
+            <select onchange="cfgAppsDraft[${idx}].category = this.value">${catOptions}</select>
+            <button type="button" class="btn btn-red btn-sm" onclick="removeConfigAppRow(${idx})" title="Remove">✕</button>
+        </div>`;
+    }).join('');
+}
+
+function addConfigAppRow() {
+    const nameEl = document.getElementById('cfgNewAppName');
+    const pathEl = document.getElementById('cfgNewAppPath');
+    const catEl = document.getElementById('cfgNewAppCategory');
+    const name = nameEl.value.trim();
+    const executablePath = pathEl.value.trim();
+    const category = catEl.value || 'General';
+
+    if (!name || !executablePath) {
+        return showToast('Enter both an Application Name and Executable Path / URL.');
+    }
+
+    cfgAppsDraft.push({
+        id: (crypto?.randomUUID ? crypto.randomUUID() : `app-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`),
+        name,
+        executablePath,
+        arguments: '',
+        iconPath: '',
+        category,
+        isEnabled: true
+    });
+    nameEl.value = '';
+    pathEl.value = '';
+    renderConfigAppsList();
+}
+
+function removeConfigAppRow(idx) {
+    cfgAppsDraft.splice(idx, 1);
+    renderConfigAppsList();
+}
+
+async function triggerRemoteAutoDetectApps() {
+    const kioskId = document.getElementById('cfgKioskId').value;
+    if (!kioskId) return;
+    try {
+        showToast('Asking kiosk to auto-detect installed applications...');
+        await apiFetch('/api/admin/command', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ kioskId, action: 'auto_detect_apps' })
+        });
+        setTimeout(async () => {
+            await fetchKiosks(false);
+            const k = kiosksData.find(x => x.kioskId === kioskId);
+            if (k && Array.isArray(k.allowedApps)) {
+                cfgAppsDraft = k.allowedApps.map(a => ({
+                    id: a.id || a.Id || '',
+                    name: a.name || a.Name || '',
+                    executablePath: a.executablePath || a.ExecutablePath || '',
+                    arguments: a.arguments || a.Arguments || '',
+                    iconPath: a.iconPath || a.IconPath || '',
+                    category: a.category || a.Category || 'General',
+                    isEnabled: (a.isEnabled ?? a.IsEnabled) !== false
+                }));
+                renderConfigAppsList();
+                showToast('Installed applications refreshed from kiosk!');
+            }
+        }, 3200);
+    } catch (err) {
+        showToast('Auto-detect request failed: ' + err.message);
+    }
+}
+
 function openConfigModal(kioskId) {
     const k = kiosksData.find(x => x.kioskId === kioskId);
     if (!k) return;
+
+    switchConfigTab('general');
     document.getElementById('cfgKioskId').value = kioskId;
     document.getElementById('cfgModalTitle').textContent = `Configure: ${k.displayName}`;
+
+    // General & Branding
     document.getElementById('cfgDisplayName').value = k.displayName || '';
     document.getElementById('cfgHotelName').value = k.hotelName || '';
+    document.getElementById('cfgLogoPath').value = k.logoImagePath || 'Assets/hotel_logo.png';
     document.getElementById('cfgHomePageUrl').value = k.homePageUrl || 'https://www.google.ca';
     document.getElementById('cfgSyncInterval').value = k.syncIntervalMinutes || 30;
     document.getElementById('cfgIdleTimeout').value = k.idleTimeoutSeconds || 240;
     document.getElementById('cfgEnableScreensaver').checked = k.enableScreenSaver !== false;
-    document.getElementById('cfgBlockDownloads').checked = k.blockBrowserDownloads !== false;
+    document.getElementById('cfgAllowLiveView').checked = k.allowRemoteLiveView !== false;
+    document.getElementById('cfgAdminPassword').value = '';
+
+    // Security & Lockdown
     document.getElementById('cfgLockdown').checked = !!k.lockdownEnabled;
+    document.getElementById('cfgBlockDownloads').checked = k.blockBrowserDownloads !== false;
+    document.getElementById('cfgAutoResetDownloads').checked = k.autoResetDownloads !== false;
+    document.getElementById('cfgBlockDriveAccess').checked = k.blockDriveAccess !== false;
+    document.getElementById('cfgBlockUsbStorage').checked = !!k.blockUsbStorage;
+    const usbHelp = document.getElementById('cfgUsbHelp');
+    if (usbHelp) {
+        usbHelp.textContent = k.isAdminSession
+            ? 'This kiosk is currently running with Administrator privileges — USB storage blocking can be toggled immediately.'
+            : 'Blocks USB storage drives while keeping keyboards, mice, and printers working. Note: Currently signed in as a standard user (' + (k.loggedInUser || 'KioskUser') + '), so toggling USBSTOR requires running KioskBiz as Administrator once.';
+    }
+
+    // Printer
+    const printerSel = document.getElementById('cfgPrinterSelect');
+    const installed = Array.isArray(k.installedPrinters) ? k.installedPrinters : [];
+    const curPrinter = k.designatedPrinterName || '';
+    const printerNames = [...installed];
+    if (curPrinter && !printerNames.includes(curPrinter)) {
+        printerNames.push(curPrinter);
+    }
+    printerSel.innerHTML = '<option value="">(Use Windows System Default Printer)</option>' +
+        printerNames.map(p => `<option value="${escapeHtml(p)}" ${p === curPrinter ? 'selected' : ''}>${escapeHtml(p)}</option>`).join('');
+    document.getElementById('cfgPrinterCustom').value = '';
+    document.getElementById('cfgShowPrintDialog').checked = k.showPrintDialog !== false;
+    const printerHelp = document.getElementById('cfgPrinterHelp');
+    if (printerHelp) {
+        printerHelp.textContent = installed.length
+            ? `${installed.length} printer(s) detected on ${k.machineName || 'this kiosk'}.`
+            : 'No printers reported yet (the kiosk will report installed printers automatically on its next check-in after updating to v2.3+).';
+    }
+
+    // Web Filtering
+    document.getElementById('cfgFilterEnabled').checked = k.filterEnabled !== false;
+    document.getElementById('cfgBlockAdult').checked = k.blockAdultContent !== false;
+    const domains = Array.isArray(k.blockedDomains) ? k.blockedDomains : [];
+    const keywords = Array.isArray(k.blockedKeywords) ? k.blockedKeywords : [];
+    document.getElementById('cfgBlockedDomains').value = domains.join('\n');
+    document.getElementById('cfgBlockedKeywords').value = keywords.join('\n');
+
+    // Allowed Apps
+    const rawApps = Array.isArray(k.allowedApps) ? k.allowedApps : [];
+    cfgAppsDraft = rawApps.map(a => ({
+        id: a.id || a.Id || '',
+        name: a.name || a.Name || '',
+        executablePath: a.executablePath || a.ExecutablePath || '',
+        arguments: a.arguments || a.Arguments || '',
+        iconPath: a.iconPath || a.IconPath || '',
+        category: a.category || a.Category || 'General',
+        isEnabled: (a.isEnabled ?? a.IsEnabled) !== false
+    }));
+    renderConfigAppsList();
+
     document.getElementById('configModal').classList.remove('hidden');
 }
 
@@ -719,24 +879,68 @@ function closeConfigModal() {
     document.getElementById('configModal').classList.add('hidden');
 }
 
-async function submitConfigUpdate() {
-    const kioskId = document.getElementById('cfgKioskId').value;
+function parseLinesList(text) {
+    return (text || '')
+        .split(/\r?\n|,/)
+        .map(s => s.trim().toLowerCase())
+        .filter(Boolean)
+        .filter((v, i, arr) => arr.indexOf(v) === i);
+}
+
+async function submitConfigUpdate(pushToAll = false) {
+    const targetId = pushToAll ? 'ALL' : document.getElementById('cfgKioskId').value;
+    if (pushToAll && !confirm('Push all these settings (Branding, Security, Web Filtering, Allowed Apps, Screensaver, Sync) to EVERY registered kiosk?\n\n(Each kiosk will keep its own Kiosk Name and Designated Printer.)')) {
+        return;
+    }
+
+    const customPrinter = document.getElementById('cfgPrinterCustom').value.trim();
+    const selectedPrinter = customPrinter || document.getElementById('cfgPrinterSelect').value;
+    const newAdminPassword = document.getElementById('cfgAdminPassword').value.trim();
+
+    const cleanedApps = cfgAppsDraft
+        .map(a => ({
+            id: a.id || '',
+            name: (a.name || '').trim(),
+            executablePath: (a.executablePath || '').trim(),
+            arguments: a.arguments || '',
+            iconPath: a.iconPath || '',
+            category: (a.category || 'General').trim() || 'General',
+            isEnabled: a.isEnabled !== false
+        }))
+        .filter(a => a.name && a.executablePath);
+
     const configUpdate = {
         kioskDisplayName: document.getElementById('cfgDisplayName').value.trim(),
         hotelName: document.getElementById('cfgHotelName').value.trim(),
+        logoImagePath: document.getElementById('cfgLogoPath').value.trim(),
         homePageUrl: document.getElementById('cfgHomePageUrl').value.trim(),
         syncIntervalMinutes: Math.max(1, Math.min(1440, parseInt(document.getElementById('cfgSyncInterval').value, 10) || 30)),
-        idleTimeoutSeconds: parseInt(document.getElementById('cfgIdleTimeout').value, 10) || 240,
+        allowRemoteLiveView: document.getElementById('cfgAllowLiveView').checked,
+        idleTimeoutSeconds: Math.max(15, parseInt(document.getElementById('cfgIdleTimeout').value, 10) || 240),
         enableScreenSaver: document.getElementById('cfgEnableScreensaver').checked,
+        lockdownModeEnabled: document.getElementById('cfgLockdown').checked,
         blockBrowserDownloads: document.getElementById('cfgBlockDownloads').checked,
-        lockdownModeEnabled: document.getElementById('cfgLockdown').checked
+        autoResetDownloads: document.getElementById('cfgAutoResetDownloads').checked,
+        blockDriveAccess: document.getElementById('cfgBlockDriveAccess').checked,
+        blockUsbStorage: document.getElementById('cfgBlockUsbStorage').checked,
+        designatedPrinterName: selectedPrinter,
+        showPrintDialog: document.getElementById('cfgShowPrintDialog').checked,
+        filterEnabled: document.getElementById('cfgFilterEnabled').checked,
+        blockAdultContent: document.getElementById('cfgBlockAdult').checked,
+        blockedDomains: parseLinesList(document.getElementById('cfgBlockedDomains').value),
+        blockedKeywords: parseLinesList(document.getElementById('cfgBlockedKeywords').value),
+        allowedApps: cleanedApps
     };
+
+    if (newAdminPassword) {
+        configUpdate.adminPassword = newAdminPassword;
+    }
 
     try {
         const res = await apiFetch('/api/admin/config', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ kioskId, configUpdate })
+            body: JSON.stringify({ kioskId: targetId, configUpdate })
         });
         const data = await res.json();
         closeConfigModal();

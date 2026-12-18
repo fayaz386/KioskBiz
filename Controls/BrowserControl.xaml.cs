@@ -26,10 +26,12 @@ namespace KioskBiz.Controls
             InitializeWebViewAsync();
         }
 
-        public void ApplySettings(AppSettings settings)
+        public void ApplySettings(AppSettings settings, bool navigateHome = true)
         {
+            string previousHome = _settings?.HomePageUrl ?? string.Empty;
             _settings = settings ?? new AppSettings();
-            if (_isInitialized && WebViewHost.CoreWebView2 != null)
+            if (_isInitialized && WebViewHost.CoreWebView2 != null &&
+                (navigateHome || !string.Equals(previousHome, _settings.HomePageUrl, StringComparison.OrdinalIgnoreCase)))
             {
                 NavigateToUrl(_settings.HomePageUrl);
             }
