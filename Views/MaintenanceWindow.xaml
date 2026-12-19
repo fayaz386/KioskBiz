@@ -1,0 +1,52 @@
+<Window x:Class="KioskBiz.Views.MaintenanceWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="KioskBiz - Maintenance Mode"
+        WindowStyle="None"
+        WindowState="Maximized"
+        ResizeMode="NoResize"
+        Topmost="True"
+        ShowInTaskbar="False"
+        Background="#0B1120"
+        Closing="Window_Closing">
+    <Grid>
+        <Grid.Background>
+            <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                <GradientStop Color="#0B1120" Offset="0.0"/>
+                <GradientStop Color="#1A252F" Offset="0.55"/>
+                <GradientStop Color="#0F172A" Offset="1.0"/>
+            </LinearGradientBrush>
+        </Grid.Background>
+
+        <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" MaxWidth="860" Margin="40">
+            <!-- Hotel Logo -->
+            <Image x:Name="ImgHotelLogo" Height="72" MaxWidth="280" Stretch="Uniform" HorizontalAlignment="Center" Margin="0,0,0,18" Visibility="Collapsed"/>
+            <TextBlock x:Name="TxtHotelName" Text="Hotel Business Centre" FontSize="20" FontWeight="SemiBold" Foreground="#94A3B8" HorizontalAlignment="Center" TextAlignment="Center" Margin="0,0,0,28"/>
+
+            <!-- Maintenance Card -->
+            <Border Background="#111827" BorderBrush="#F59E0B" BorderThickness="2" CornerRadius="16" Padding="48,40">
+                <StackPanel HorizontalAlignment="Center">
+                    <Border Background="#33F59E0B" CornerRadius="999" Padding="18,8" HorizontalAlignment="Center" Margin="0,0,0,22">
+                        <TextBlock Text="&#x1F6E0;  MAINTENANCE MODE" FontSize="15" FontWeight="Bold" Foreground="#FBBF24"/>
+                    </Border>
+
+                    <TextBlock x:Name="TxtMaintenanceMessage"
+                               Text="Maintenance Mode. Not currently available. Sorry for Inconvenience."
+                               FontSize="32" FontWeight="Bold" Foreground="White"
+                               TextWrapping="Wrap" TextAlignment="Center" LineHeight="44" Margin="0,0,0,18"/>
+
+                    <TextBlock x:Name="TxtSubStatus"
+                               Text="This business centre computer is temporarily offline for scheduled updates. Please check back shortly or contact the Front Desk for assistance."
+                               FontSize="16" Foreground="#CBD5E1"
+                               TextWrapping="Wrap" TextAlignment="Center" LineHeight="24"/>
+                </StackPanel>
+            </Border>
+
+            <TextBlock Text="KioskBiz © 2026 West Star Hospitality Group Ltd." FontSize="12" Foreground="#64748B" HorizontalAlignment="Center" Margin="0,28,0,0"/>
+        </StackPanel>
+
+        <!-- Hidden Admin Secret Corner (Triple-click bottom-right to open Admin Settings if needed locally) -->
+        <Border HorizontalAlignment="Right" VerticalAlignment="Bottom" Width="28" Height="28"
+                Background="Transparent" Cursor="Arrow" MouseDown="SecretCorner_MouseDown"/>
+    </Grid>
+</Window>

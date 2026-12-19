@@ -67,6 +67,8 @@ namespace KioskBiz.Models
         public bool EnableScreenSaver { get; set; } = true;
         public int IdleTimeoutSeconds { get; set; } = 240; // Default: 240 seconds (4 minutes)
         public bool AutoResetDownloads { get; set; } = true;
+        public bool MaintenanceModeEnabled { get; set; } = false;
+        public string MaintenanceMessage { get; set; } = "Maintenance Mode. Not currently available. Sorry for Inconvenience.";
         public string AutoLoginUsername { get; set; } = "KioskUser";
         public bool AutoLoginEnabled { get; set; } = false;
         public List<AllowedApp> AllowedApps { get; set; } = new List<AllowedApp>();

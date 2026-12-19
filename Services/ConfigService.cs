@@ -32,19 +32,34 @@ namespace KioskBiz.Services
                 }
 
                 // When running with Administrator privileges, grant built-in Users (SID S-1-5-32-545)
-                // Modify permissions on C:\ProgramData\KioskBiz so KioskUser can also save Admin Settings cleanly.
+                // Modify permissions on C:\ProgramData\KioskBiz AND the KioskBiz app folder so KioskUser
+                // can save Admin Settings and apply 1-click Portal auto-updates cleanly.
                 if (DriveSecurityHelper.IsAdminUserLoggedOn())
                 {
-                    var psi = new ProcessStartInfo
+                    GrantUsersModifyPermission(CommonAppDataDir);
+                    string appBaseDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/');
+                    if (!string.IsNullOrWhiteSpace(appBaseDir) && Directory.Exists(appBaseDir))
                     {
-                        FileName = "icacls.exe",
-                        Arguments = $"\"{CommonAppDataDir}\" /grant *S-1-5-32-545:(OI)(CI)M /T /C /Q",
-                        UseShellExecute = false,
-                        CreateNoWindow = true
-                    };
-                    using var p = Process.Start(psi);
-                    p?.WaitForExit(3000);
+                        GrantUsersModifyPermission(appBaseDir);
+                    }
                 }
+            }
+            catch { }
+        }
+
+        private static void GrantUsersModifyPermission(string folderPath)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = "icacls.exe",
+                    Arguments = $"\"{folderPath}\" /grant *S-1-5-32-545:(OI)(CI)M /T /C /Q",
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                using var p = Process.Start(psi);
+                p?.WaitForExit(4000);
             }
             catch { }
         }

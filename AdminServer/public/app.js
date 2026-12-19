@@ -136,7 +136,7 @@ document.querySelectorAll('.nav-tab').forEach(btn => {
 function switchTab(tab) {
     activeTab = tab;
     document.querySelectorAll('.nav-tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
-    ['dashboard', 'livewall', 'usage', 'events', 'setup'].forEach(t => {
+    ['dashboard', 'livewall', 'usage', 'updates', 'events', 'setup'].forEach(t => {
         document.getElementById(`tab-${t}`).classList.toggle('hidden', t !== tab);
     });
 
@@ -149,6 +149,10 @@ function switchTab(tab) {
     if (tab === 'usage') {
         populateUsageKioskDropdown();
         fetchUsageHistory();
+    }
+    if (tab === 'updates') {
+        fetchUpdatePackageInfo();
+        renderUpdatesTable();
     }
     if (tab === 'events') fetchEvents();
     if (tab === 'setup') fetchSettings();
@@ -185,6 +189,9 @@ async function fetchKiosks(showNotice = false) {
         if (activeTab === 'livewall') {
             renderLiveWallStructure();
             refreshAllWallSnapshots(false);
+        }
+        if (activeTab === 'updates') {
+            renderUpdatesTable();
         }
         if (liveModalKioskId) updateLiveModalTelemetry();
         if (showNotice) showToast('Dashboard refreshed.');
@@ -261,9 +268,11 @@ function renderDashboard() {
     tbody.innerHTML = filtered.map(k => {
         const statusBadge = !k.isOnline
             ? '<span class="badge badge-offline">● Offline</span>'
-            : k.screenSaverActive
-                ? '<span class="badge badge-idle">● Screensaver</span>'
-                : '<span class="badge badge-online">● Online</span>';
+            : k.maintenanceModeEnabled
+                ? '<span class="badge badge-locked">● Maintenance</span>'
+                : k.screenSaverActive
+                    ? '<span class="badge badge-idle">● Screensaver</span>'
+                    : '<span class="badge badge-online">● Online</span>';
 
         const modeBadge = k.lockdownEnabled
             ? '<span class="badge badge-locked">Locked</span>'
@@ -286,7 +295,7 @@ function renderDashboard() {
             <td>${statusBadge}</td>
             <td>
                 <div class="kiosk-name">${escapeHtml(k.displayName)}</div>
-                <div class="kiosk-meta">${escapeHtml(k.machineName)} · Every ${k.syncIntervalMinutes || 30}m</div>
+                <div class="kiosk-meta">${escapeHtml(k.machineName)} · v${escapeHtml(k.version || '?')} · Every ${k.syncIntervalMinutes || 30}m</div>
             </td>
             <td>${escapeHtml(k.hotelName)}</td>
             <td>
@@ -305,6 +314,7 @@ function renderDashboard() {
                 <div class="actions-cell">
                     <button class="btn btn-green btn-sm" onclick="openLiveModal('${escapeHtml(k.kioskId)}')" title="Open Real-Time Live View">Live View</button>
                     <button class="btn btn-primary btn-sm" onclick="openConfigModal('${escapeHtml(k.kioskId)}')" title="Remote Config">Config</button>
+                    <button class="btn ${k.maintenanceModeEnabled ? 'btn-green' : 'btn-amber'} btn-sm" onclick="toggleKioskMaintenance('${escapeHtml(k.kioskId)}')" title="${k.maintenanceModeEnabled ? 'Turn Maintenance Mode OFF' : 'Turn Maintenance Mode ON'}">${k.maintenanceModeEnabled ? 'Exit Maint.' : 'Maint.'}</button>
                     <button class="btn btn-amber btn-sm" onclick="sendCommand('${escapeHtml(k.kioskId)}', 'reset_session')" title="Clear Guest Session">Reset</button>
                     <button class="btn btn-outline btn-sm" onclick="sendCommand('${escapeHtml(k.kioskId)}', 'restart_app')" title="Restart KioskBiz App">Restart</button>
                     <button class="btn btn-red btn-sm" onclick="sendCommand('${escapeHtml(k.kioskId)}', 'restart_pc')" title="Reboot PC">Reboot</button>
@@ -591,9 +601,16 @@ function updateLiveModalTelemetry() {
     document.getElementById('liveModalTitle').textContent = `${k.displayName} (${k.hotelName})`;
     document.getElementById('lvStatus').innerHTML = !k.isOnline
         ? '<span style="color:#f87171;">Offline</span>'
-        : k.screenSaverActive
-            ? '<span style="color:#c4b5fd;">Screensaver Active</span>'
-            : '<span style="color:#34d399;">Online · Active</span>';
+        : k.maintenanceModeEnabled
+            ? '<span style="color:#fbbf24;">Maintenance Mode</span>'
+            : k.screenSaverActive
+                ? '<span style="color:#c4b5fd;">Screensaver Active</span>'
+                : '<span style="color:#34d399;">Online · Active</span>';
+    const maintBtn = document.getElementById('btnLiveMaintToggle');
+    if (maintBtn) {
+        maintBtn.textContent = k.maintenanceModeEnabled ? 'Exit Maint.' : 'Maintenance';
+        maintBtn.className = k.maintenanceModeEnabled ? 'btn btn-green btn-sm' : 'btn btn-amber btn-sm';
+    }
     document.getElementById('lvInterval').textContent = `Every ${k.syncIntervalMinutes || 30} min`;
     document.getElementById('lvMachine').textContent = k.machineName || '—';
     document.getElementById('lvHotel').textContent = k.hotelName || '—';
@@ -658,6 +675,189 @@ function sendLiveNavigate() {
 function openConfigForLiveKiosk() {
     if (!liveModalKioskId) return;
     openConfigModal(liveModalKioskId);
+}
+
+function toggleLiveMaintenance() {
+    if (!liveModalKioskId) return;
+    toggleKioskMaintenance(liveModalKioskId);
+}
+
+function pushLiveAppUpdate() {
+    if (!liveModalKioskId) return;
+    pushAppUpdate(liveModalKioskId);
+}
+
+// ---------- Maintenance Mode & 1-Click App Updates ----------
+
+let currentUpdatePackage = { available: false };
+
+async function toggleKioskMaintenance(kioskId) {
+    const k = kiosksData.find(x => x.kioskId === kioskId);
+    if (!k) return;
+    const enabling = !k.maintenanceModeEnabled;
+    let message = k.maintenanceMessage || 'Maintenance Mode. Not currently available. Sorry for Inconvenience.';
+    if (enabling) {
+        const entered = prompt('Enter Maintenance Mode message to show on kiosk screen:', message);
+        if (entered === null) return;
+        message = entered.trim() || message;
+    } else if (!confirm(`Turn OFF Maintenance Mode on "${k.displayName}" and return it to guest use?`)) {
+        return;
+    }
+    await applyMaintenanceMode(kioskId, enabling, message);
+}
+
+async function setMaintenanceModeFromPanel(enabled) {
+    const targetId = document.getElementById('selMaintTarget')?.value || 'ALL';
+    const message = (document.getElementById('txtMaintMessage')?.value || '').trim() || 'Maintenance Mode. Not currently available. Sorry for Inconvenience.';
+    if (targetId === 'ALL' && !confirm(`${enabled ? 'Turn ON' : 'Turn OFF'} Maintenance Mode for ALL kiosks?`)) {
+        return;
+    }
+    await applyMaintenanceMode(targetId, enabled, message);
+}
+
+async function applyMaintenanceMode(kioskId, enabled, message) {
+    try {
+        const res = await apiFetch('/api/admin/maintenance', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ kioskId, enabled, message })
+        });
+        const data = await res.json();
+        showToast(data.message || (enabled ? 'Maintenance Mode enabled.' : 'Maintenance Mode disabled.'));
+        fetchKiosks(false);
+    } catch (err) {
+        showToast('Failed to update Maintenance Mode: ' + err.message);
+    }
+}
+
+async function fetchUpdatePackageInfo() {
+    try {
+        const res = await apiFetch('/api/admin/update-package');
+        currentUpdatePackage = await res.json();
+        const badge = document.getElementById('lblCurrentPkgBadge');
+        const infoBox = document.getElementById('pkgCurrentInfo');
+        if (currentUpdatePackage && currentUpdatePackage.available) {
+            const mb = (currentUpdatePackage.sizeBytes / (1024 * 1024)).toFixed(2);
+            badge.textContent = `Ready: v${currentUpdatePackage.version}`;
+            badge.className = 'badge badge-online';
+            infoBox.innerHTML = `<strong>Active Package:</strong> ${escapeHtml(currentUpdatePackage.fileName)} &nbsp;·&nbsp; <strong>v${escapeHtml(currentUpdatePackage.version)}</strong> &nbsp;·&nbsp; ${mb} MB<br>
+                <span style="color:#94a3b8;">Uploaded ${new Date(currentUpdatePackage.uploadedAt).toLocaleString()} · SHA-256: <code>${escapeHtml((currentUpdatePackage.sha256 || '').slice(0, 16))}...</code></span>
+                ${currentUpdatePackage.notes ? `<div style="margin-top:4px; color:#e2e8f0;">Notes: ${escapeHtml(currentUpdatePackage.notes)}</div>` : ''}`;
+        } else {
+            badge.textContent = 'No Package Uploaded';
+            badge.className = 'badge badge-unlocked';
+            infoBox.innerHTML = 'No update package uploaded yet. Zip the contents of your <code>publish</code> folder and upload it below.';
+        }
+    } catch { }
+}
+
+async function uploadUpdatePackage() {
+    const fileInput = document.getElementById('fileUpdateZip');
+    const file = fileInput?.files?.[0];
+    if (!file) {
+        return showToast('Please select a KioskBiz .zip file first.');
+    }
+    const version = (document.getElementById('txtUploadVersion')?.value || '').trim() || '2.5.0';
+    const notes = (document.getElementById('txtUploadNotes')?.value || '').trim();
+    const btn = document.getElementById('btnUploadUpdateZip');
+
+    btn.disabled = true;
+    btn.textContent = 'Uploading...';
+    try {
+        const res = await apiFetch('/api/admin/update-package', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/zip',
+                'X-Update-Version': encodeURIComponent(version),
+                'X-File-Name': encodeURIComponent(file.name),
+                'X-Update-Notes': encodeURIComponent(notes)
+            },
+            body: file
+        });
+        const data = await res.json();
+        if (res.ok && data.success) {
+            fileInput.value = '';
+            showToast(`Uploaded update package v${version} successfully!`);
+            await fetchUpdatePackageInfo();
+            renderUpdatesTable();
+        } else {
+            showToast('Upload failed: ' + (data.error || 'Unknown error'));
+        }
+    } catch (err) {
+        showToast('Upload error: ' + err.message);
+    } finally {
+        btn.disabled = false;
+        btn.textContent = '⬆ Upload Update Package to Portal';
+    }
+}
+
+async function pushAppUpdate(kioskId) {
+    if (!currentUpdatePackage || !currentUpdatePackage.available) {
+        await fetchUpdatePackageInfo();
+        if (!currentUpdatePackage || !currentUpdatePackage.available) {
+            return showToast('Upload a KioskBiz .zip update package in the Updates & Maint. tab first.');
+        }
+    }
+    const targetLabel = kioskId === 'ALL' ? 'ALL registered kiosks' : 'this kiosk';
+    if (!confirm(`Push KioskBiz v${currentUpdatePackage.version} to ${targetLabel}?\n\nEach kiosk will show Maintenance Mode, download the update, swap files, and restart automatically.`)) {
+        return;
+    }
+
+    try {
+        const res = await apiFetch(`/api/admin/kiosks/${encodeURIComponent(kioskId)}/push-update`, { method: 'POST' });
+        const data = await res.json();
+        showToast(data.message || 'Update command sent.');
+        fetchKiosks(false);
+    } catch (err) {
+        showToast('Push update failed: ' + err.message);
+    }
+}
+
+function renderUpdatesTable() {
+    const sel = document.getElementById('selMaintTarget');
+    if (sel) {
+        const prev = sel.value || 'ALL';
+        sel.innerHTML = '<option value="ALL">ALL Kiosks</option>' +
+            kiosksData.map(k => `<option value="${escapeHtml(k.kioskId)}" ${k.kioskId === prev ? 'selected' : ''}>${escapeHtml(k.displayName)}</option>`).join('');
+    }
+
+    const tbody = document.getElementById('updatesTableBody');
+    if (!tbody) return;
+    if (!kiosksData.length) {
+        tbody.innerHTML = '<tr><td colspan="6" style="text-align:center; padding:24px; color:#94a3b8;">No kiosks registered yet.</td></tr>';
+        return;
+    }
+
+    tbody.innerHTML = kiosksData.map(k => {
+        const statusBadge = !k.isOnline
+            ? '<span class="badge badge-offline">● Offline</span>'
+            : k.maintenanceModeEnabled
+                ? '<span class="badge badge-locked">● Maintenance</span>'
+                : '<span class="badge badge-online">● Online</span>';
+        const maintBadge = k.maintenanceModeEnabled
+            ? '<span class="badge badge-locked">ON</span>'
+            : '<span class="badge badge-unlocked">OFF</span>';
+        const updStatus = k.lastUpdateMessage
+            ? `<div style="font-size:12px;">${escapeHtml(k.lastUpdateMessage)}</div><div class="kiosk-meta">${formatTimeAgo(k.lastUpdateAt)}</div>`
+            : '<span style="color:#64748b;">—</span>';
+
+        return `<tr>
+            <td>
+                <div class="kiosk-name">${escapeHtml(k.displayName)}</div>
+                <div class="kiosk-meta">${escapeHtml(k.machineName)} · ${escapeHtml(k.loggedInUser || '')}</div>
+            </td>
+            <td>${statusBadge}</td>
+            <td><code>v${escapeHtml(k.version || '?')}</code></td>
+            <td>${maintBadge}</td>
+            <td>${updStatus}</td>
+            <td>
+                <div class="actions-cell">
+                    <button class="btn btn-green btn-sm" onclick="pushAppUpdate('${escapeHtml(k.kioskId)}')">🚀 Push Update</button>
+                    <button class="btn ${k.maintenanceModeEnabled ? 'btn-outline' : 'btn-amber'} btn-sm" onclick="toggleKioskMaintenance('${escapeHtml(k.kioskId)}')">${k.maintenanceModeEnabled ? 'Exit Maint.' : 'Maint. ON'}</button>
+                </div>
+            </td>
+        </tr>`;
+    }).join('');
 }
 
 // ---------- Remote Commands & Config ----------

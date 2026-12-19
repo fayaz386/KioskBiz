@@ -39,6 +39,8 @@ namespace KioskBiz.Services
         public bool blockDriveAccess { get; set; } = true;
         public bool blockUsbStorage { get; set; }
         public bool autoResetDownloads { get; set; } = true;
+        public bool maintenanceModeEnabled { get; set; }
+        public string maintenanceMessage { get; set; } = string.Empty;
         public string designatedPrinterName { get; set; } = string.Empty;
         public bool showPrintDialog { get; set; } = true;
         public List<string> installedPrinters { get; set; } = new List<string>();
@@ -57,7 +59,7 @@ namespace KioskBiz.Services
         public bool enableScreenSaver { get; set; } = true;
         public int uptimeMinutes { get; set; }
         public int memoryUsageMb { get; set; }
-        public string version { get; set; } = "2.4.0";
+        public string version { get; set; } = "2.5.0";
         public string? screenshotBase64 { get; set; }
         public List<UsageLogEntry>? usageLogs { get; set; }
     }
@@ -96,6 +98,7 @@ namespace KioskBiz.Services
         public event EventHandler<string>? RemoteCommandReceived;
         public event EventHandler<string>? RemoteNavigateRequested;
         public event EventHandler<AppSettings>? RemoteConfigReceived;
+        public event EventHandler<(string Version, string Sha256)>? RemoteSelfUpdateRequested;
 
         public CentralManagementService(AppSettings settings)
         {
@@ -593,6 +596,8 @@ namespace KioskBiz.Services
                     blockDriveAccess = _settings.BlockDriveAccess,
                     blockUsbStorage = usbBlockedActual || _settings.BlockUsbStorage,
                     autoResetDownloads = _settings.AutoResetDownloads,
+                    maintenanceModeEnabled = _settings.MaintenanceModeEnabled,
+                    maintenanceMessage = _settings.MaintenanceMessage ?? string.Empty,
                     designatedPrinterName = _settings.DesignatedPrinterName ?? string.Empty,
                     showPrintDialog = _settings.ShowPrintDialog,
                     installedPrinters = installedPrinters,
@@ -611,7 +616,7 @@ namespace KioskBiz.Services
                     enableScreenSaver = _settings.EnableScreenSaver,
                     uptimeMinutes = (int)(Environment.TickCount64 / 60000),
                     memoryUsageMb = memoryMb,
-                    version = "2.4.0",
+                    version = "2.5.0",
                     screenshotBase64 = screenshotBase64,
                     usageLogs = usageBatch.Count > 0 ? usageBatch : null
                 };
@@ -700,6 +705,12 @@ namespace KioskBiz.Services
                         !string.IsNullOrWhiteSpace(urlProp.GetString()))
                     {
                         RemoteNavigateRequested?.Invoke(this, urlProp.GetString()!);
+                    }
+                    else if (action.Equals("self_update", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string ver = cmdEl.TryGetProperty("version", out var vProp) ? (vProp.GetString() ?? string.Empty) : string.Empty;
+                        string sha = cmdEl.TryGetProperty("sha256", out var sProp) ? (sProp.GetString() ?? string.Empty) : string.Empty;
+                        RemoteSelfUpdateRequested?.Invoke(this, (ver, sha));
                     }
                     else
                     {
@@ -792,6 +803,22 @@ namespace KioskBiz.Services
                     (ard.ValueKind == JsonValueKind.True || ard.ValueKind == JsonValueKind.False))
                 {
                     _settings.AutoResetDownloads = ard.GetBoolean();
+                    updated = true;
+                }
+
+                if (updateObj.TryGetProperty("maintenanceModeEnabled", out var mme) &&
+                    (mme.ValueKind == JsonValueKind.True || mme.ValueKind == JsonValueKind.False))
+                {
+                    _settings.MaintenanceModeEnabled = mme.GetBoolean();
+                    updated = true;
+                }
+
+                if (updateObj.TryGetProperty("maintenanceMessage", out var mm) && mm.ValueKind == JsonValueKind.String)
+                {
+                    string msg = (mm.GetString() ?? string.Empty).Trim();
+                    _settings.MaintenanceMessage = string.IsNullOrWhiteSpace(msg)
+                        ? "Maintenance Mode. Not currently available. Sorry for Inconvenience."
+                        : msg;
                     updated = true;
                 }
 
@@ -940,6 +967,39 @@ namespace KioskBiz.Services
             {
                 Interlocked.Exchange(ref _screenUploadInFlight, 0);
             }
+        }
+
+        public async Task ReportUpdateStatusAsync(string status, string message)
+        {
+            if (!_settings.CentralSyncEnabled || string.IsNullOrWhiteSpace(_settings.CentralServerUrl))
+                return;
+
+            try
+            {
+                string serverUrl = NormalizeServerUrl(_settings.CentralServerUrl);
+                var payload = new
+                {
+                    kioskId = _settings.KioskId,
+                    kioskName = string.IsNullOrWhiteSpace(_settings.KioskDisplayName)
+                        ? Environment.MachineName
+                        : _settings.KioskDisplayName,
+                    status = status ?? string.Empty,
+                    message = message ?? string.Empty,
+                    version = "2.5.0"
+                };
+
+                using var req = new HttpRequestMessage(HttpMethod.Post, $"{serverUrl}/api/kiosk/update-status")
+                {
+                    Content = JsonContent.Create(payload)
+                };
+                req.Headers.Add("ngrok-skip-browser-warning", "true");
+                if (!string.IsNullOrWhiteSpace(_settings.CentralApiKey))
+                {
+                    req.Headers.Add("X-Kiosk-Key", _settings.CentralApiKey.Trim());
+                }
+                using var _ = await HttpClient.SendAsync(req);
+            }
+            catch { }
         }
 
         public void Dispose()

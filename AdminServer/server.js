@@ -12,8 +12,12 @@ const KIOSKS_FILE = path.join(DATA_DIR, 'kiosks.json');
 const EVENTS_FILE = path.join(DATA_DIR, 'events.json');
 const USAGE_FILE = path.join(DATA_DIR, 'usage_history.json');
 const SCREENS_DIR = path.join(DATA_DIR, 'screens');
+const UPDATES_DIR = path.join(DATA_DIR, 'updates');
+const UPDATE_ZIP_FILE = path.join(UPDATES_DIR, 'latest.zip');
+const UPDATE_META_FILE = path.join(UPDATES_DIR, 'metadata.json');
 
 const MAX_SCREEN_BYTES = 3 * 1024 * 1024; // 3 MB safety limit
+const MAX_UPDATE_BYTES = 100 * 1024 * 1024; // 100 MB safety limit for update zip
 const MAX_EVENTS = 250;
 const MAX_USAGE_LOGS = 5000;
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
@@ -23,6 +27,28 @@ if (!fs.existsSync(DATA_DIR)) {
 }
 if (!fs.existsSync(SCREENS_DIR)) {
     fs.mkdirSync(SCREENS_DIR, { recursive: true });
+}
+if (!fs.existsSync(UPDATES_DIR)) {
+    fs.mkdirSync(UPDATES_DIR, { recursive: true });
+}
+
+function getUpdatePackageMeta() {
+    try {
+        if (fs.existsSync(UPDATE_ZIP_FILE) && fs.existsSync(UPDATE_META_FILE)) {
+            const meta = JSON.parse(fs.readFileSync(UPDATE_META_FILE, 'utf8'));
+            const stat = fs.statSync(UPDATE_ZIP_FILE);
+            return {
+                available: true,
+                version: meta.version || 'unknown',
+                fileName: meta.fileName || 'KioskBiz_Update.zip',
+                notes: meta.notes || '',
+                sha256: meta.sha256 || '',
+                sizeBytes: stat.size,
+                uploadedAt: meta.uploadedAt || stat.mtime.toISOString()
+            };
+        }
+    } catch { }
+    return { available: false };
 }
 
 function getOnlineThresholdMs(kioskInfo) {
@@ -567,7 +593,7 @@ const server = http.createServer(async (req, res) => {
 
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Kiosk-Key');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Kiosk-Key, X-Update-Version, X-File-Name, X-Update-Notes');
 
     if (req.method === 'OPTIONS') {
         res.writeHead(204);
@@ -716,6 +742,10 @@ const server = http.createServer(async (req, res) => {
                     blockDriveAccess: payload.blockDriveAccess ?? existing.info.blockDriveAccess ?? true,
                     blockUsbStorage: payload.blockUsbStorage ?? existing.info.blockUsbStorage ?? false,
                     autoResetDownloads: payload.autoResetDownloads ?? existing.info.autoResetDownloads ?? true,
+                    maintenanceModeEnabled: payload.maintenanceModeEnabled ?? existing.info.maintenanceModeEnabled ?? false,
+                    maintenanceMessage: typeof payload.maintenanceMessage === 'string' && payload.maintenanceMessage.trim()
+                        ? payload.maintenanceMessage.trim()
+                        : (existing.info.maintenanceMessage || 'Maintenance Mode. Not currently available. Sorry for Inconvenience.'),
                     designatedPrinterName: typeof payload.designatedPrinterName === 'string' ? payload.designatedPrinterName : (existing.info.designatedPrinterName || ''),
                     showPrintDialog: payload.showPrintDialog ?? existing.info.showPrintDialog ?? true,
                     installedPrinters: Array.isArray(payload.installedPrinters) ? payload.installedPrinters : (existing.info.installedPrinters || []),
@@ -806,6 +836,52 @@ const server = http.createServer(async (req, res) => {
             const hotel = body.hotelName || k?.info?.hotelName || '';
             const count = recordKioskUsageBatch(kioskId, label, hotel, body.logs || []);
             return sendJson(res, 200, { success: true, recorded: count });
+        } catch (err) {
+            return sendJson(res, 400, { success: false, error: err.message });
+        }
+    }
+
+    // Kiosk Update Package Download (streams latest.zip to authenticated kiosk)
+    if (req.method === 'GET' && pathname === '/api/kiosk/update-package') {
+        if (!isKioskAuthorized(req)) {
+            return sendJson(res, 401, { success: false, error: 'Unauthorized kiosk key' });
+        }
+        const meta = getUpdatePackageMeta();
+        if (!meta.available || !fs.existsSync(UPDATE_ZIP_FILE)) {
+            return sendJson(res, 404, { success: false, error: 'No update package uploaded on portal' });
+        }
+        res.writeHead(200, {
+            'Content-Type': 'application/zip',
+            'Content-Length': meta.sizeBytes,
+            'Content-Disposition': `attachment; filename="${meta.fileName.replace(/"/g, '')}"`,
+            'X-Update-Version': meta.version,
+            'X-Update-Sha256': meta.sha256,
+            'Cache-Control': 'no-store'
+        });
+        fs.createReadStream(UPDATE_ZIP_FILE).pipe(res);
+        return;
+    }
+
+    // Kiosk Self-Update Progress / Error Callback
+    if (req.method === 'POST' && pathname === '/api/kiosk/update-status') {
+        if (!isKioskAuthorized(req)) {
+            return sendJson(res, 401, { success: false, error: 'Unauthorized kiosk key' });
+        }
+        try {
+            const body = await readJsonBody(req);
+            const kioskId = String(body.kioskId || '').trim();
+            const status = String(body.status || '').trim();
+            const message = String(body.message || '').trim();
+            const k = kiosks.get(kioskId);
+            const label = k?.info?.customLabel || body.kioskName || k?.info?.kioskName || k?.info?.machineName || 'Unknown Kiosk';
+            if (k) {
+                k.info.lastUpdateStatus = status;
+                k.info.lastUpdateMessage = message;
+                k.info.lastUpdateAt = new Date().toISOString();
+                scheduleSaveKiosks();
+            }
+            logEvent('system', label, `App Update [${status.toUpperCase()}]: ${message}`);
+            return sendJson(res, 200, { success: true });
         } catch (err) {
             return sendJson(res, 400, { success: false, error: err.message });
         }
@@ -1116,6 +1192,8 @@ const server = http.createServer(async (req, res) => {
                     if (typeof cfg.blockDriveAccess === 'boolean') info.blockDriveAccess = cfg.blockDriveAccess;
                     if (typeof cfg.blockUsbStorage === 'boolean') info.blockUsbStorage = cfg.blockUsbStorage;
                     if (typeof cfg.autoResetDownloads === 'boolean') info.autoResetDownloads = cfg.autoResetDownloads;
+                    if (typeof cfg.maintenanceModeEnabled === 'boolean') info.maintenanceModeEnabled = cfg.maintenanceModeEnabled;
+                    if (typeof cfg.maintenanceMessage === 'string' && cfg.maintenanceMessage.trim()) info.maintenanceMessage = cfg.maintenanceMessage.trim();
                     if (!isBulk && typeof cfg.designatedPrinterName === 'string') info.designatedPrinterName = cfg.designatedPrinterName.trim();
                     if (typeof cfg.showPrintDialog === 'boolean') info.showPrintDialog = cfg.showPrintDialog;
                     if (typeof cfg.filterEnabled === 'boolean') info.filterEnabled = cfg.filterEnabled;
@@ -1166,6 +1244,153 @@ const server = http.createServer(async (req, res) => {
             } catch (err) {
                 return sendJson(res, 400, { success: false, error: err.message });
             }
+        }
+
+        // POST /api/admin/maintenance (toggle Maintenance Mode ON/OFF per kiosk or ALL)
+        if (req.method === 'POST' && pathname === '/api/admin/maintenance') {
+            try {
+                const { kioskId, enabled, message } = await readJsonBody(req);
+                if (!kioskId || typeof enabled !== 'boolean') {
+                    return sendJson(res, 400, { success: false, error: 'kioskId and boolean enabled are required' });
+                }
+                const cleanMsg = String(message || '').trim() || 'Maintenance Mode. Not currently available. Sorry for Inconvenience.';
+                const cfgPayload = {
+                    maintenanceModeEnabled: enabled,
+                    maintenanceMessage: cleanMsg
+                };
+
+                let deliveredInstantly = 0;
+                if (kioskId === 'ALL') {
+                    for (const [id, data] of kiosks.entries()) {
+                        if (pushSseToKiosk(id, 'config', cfgPayload)) {
+                            deliveredInstantly++;
+                        } else {
+                            data.queuedConfig = { ...(data.queuedConfig || {}), ...cfgPayload };
+                        }
+                        data.info.maintenanceModeEnabled = enabled;
+                        data.info.maintenanceMessage = cleanMsg;
+                    }
+                    scheduleSaveKiosks();
+                    logEvent('command', 'ALL KIOSKS', `${enabled ? 'Enabled' : 'Disabled'} Maintenance Mode for all kiosks (${deliveredInstantly} instant).`);
+                } else {
+                    const k = kiosks.get(kioskId);
+                    if (!k) return sendJson(res, 404, { success: false, error: 'Kiosk not found' });
+                    if (pushSseToKiosk(kioskId, 'config', cfgPayload)) {
+                        deliveredInstantly = 1;
+                    } else {
+                        k.queuedConfig = { ...(k.queuedConfig || {}), ...cfgPayload };
+                    }
+                    k.info.maintenanceModeEnabled = enabled;
+                    k.info.maintenanceMessage = cleanMsg;
+                    scheduleSaveKiosks();
+                    const label = k.info.customLabel || k.info.kioskName || k.info.machineName;
+                    logEvent('command', label, `${enabled ? 'Enabled' : 'Disabled'} Maintenance Mode (${deliveredInstantly ? 'live' : 'queued'}).`);
+                }
+
+                return sendJson(res, 200, {
+                    success: true,
+                    instant: deliveredInstantly > 0,
+                    message: enabled
+                        ? (deliveredInstantly > 0 ? 'Maintenance Mode activated live!' : 'Maintenance Mode queued for next check-in.')
+                        : (deliveredInstantly > 0 ? 'Maintenance Mode turned OFF live!' : 'Exit Maintenance Mode queued for next check-in.')
+                });
+            } catch (err) {
+                return sendJson(res, 400, { success: false, error: err.message });
+            }
+        }
+
+        // GET /api/admin/update-package (inspect uploaded KioskBiz zip metadata)
+        if (req.method === 'GET' && pathname === '/api/admin/update-package') {
+            return sendJson(res, 200, getUpdatePackageMeta());
+        }
+
+        // POST /api/admin/update-package (upload new KioskBiz publish .zip binary)
+        if (req.method === 'POST' && pathname === '/api/admin/update-package') {
+            try {
+                const buf = await readRawBody(req, MAX_UPDATE_BYTES);
+                if (!buf || buf.length < 100) {
+                    return sendJson(res, 400, { success: false, error: 'Uploaded file is empty or too small.' });
+                }
+                // Verify ZIP signature ('PK\x03\x04')
+                if (!(buf[0] === 0x50 && buf[1] === 0x4B && buf[2] === 0x03 && buf[3] === 0x04)) {
+                    return sendJson(res, 400, { success: false, error: 'Invalid file format. Please upload a valid .zip archive of the publish folder.' });
+                }
+
+                const version = decodeURIComponent(String(req.headers['x-update-version'] || '')).trim() || '2.5.0';
+                const fileName = decodeURIComponent(String(req.headers['x-file-name'] || '')).trim() || `KioskBiz_v${version}.zip`;
+                const notes = decodeURIComponent(String(req.headers['x-update-notes'] || '')).trim();
+                const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+
+                fs.writeFileSync(UPDATE_ZIP_FILE, buf);
+                const meta = {
+                    version,
+                    fileName,
+                    notes,
+                    sha256,
+                    sizeBytes: buf.length,
+                    uploadedAt: new Date().toISOString()
+                };
+                fs.writeFileSync(UPDATE_META_FILE, JSON.stringify(meta, null, 2), 'utf8');
+                logEvent('system', 'Portal', `Uploaded KioskBiz update package v${version} (${(buf.length / 1024 / 1024).toFixed(2)} MB).`);
+
+                return sendJson(res, 200, { success: true, package: { available: true, ...meta } });
+            } catch (err) {
+                return sendJson(res, 400, { success: false, error: err.message });
+            }
+        }
+
+        // POST /api/admin/kiosks/:id/push-update (triggers 1-click self-update on 1 kiosk or ALL)
+        const pushUpdateMatch = pathname.match(/^\/api\/admin\/kiosks\/([^/]+)\/push-update$/);
+        if (req.method === 'POST' && pushUpdateMatch) {
+            const targetId = decodeURIComponent(pushUpdateMatch[1]);
+            const meta = getUpdatePackageMeta();
+            if (!meta.available) {
+                return sendJson(res, 400, { success: false, error: 'No update package uploaded yet. Upload a KioskBiz .zip first.' });
+            }
+
+            const cmdObj = { action: 'self_update', version: meta.version, sha256: meta.sha256 };
+            let deliveredInstantly = 0;
+
+            if (targetId === 'ALL') {
+                for (const [id, data] of kiosks.entries()) {
+                    if (pushSseToKiosk(id, 'command', cmdObj)) {
+                        deliveredInstantly++;
+                        data.info.lastUpdateStatus = 'sent';
+                        data.info.lastUpdateMessage = `Sent v${meta.version} update command...`;
+                    } else {
+                        data.queuedCommand = cmdObj;
+                        data.info.lastUpdateStatus = 'queued';
+                        data.info.lastUpdateMessage = `Queued v${meta.version} for next check-in.`;
+                    }
+                    data.info.lastUpdateAt = new Date().toISOString();
+                }
+                scheduleSaveKiosks();
+                logEvent('command', 'ALL KIOSKS', `Pushed KioskBiz v${meta.version} app update to all kiosks (${deliveredInstantly} instant).`);
+            } else {
+                const k = kiosks.get(targetId);
+                if (!k) return sendJson(res, 404, { success: false, error: 'Kiosk not found' });
+                if (pushSseToKiosk(targetId, 'command', cmdObj)) {
+                    deliveredInstantly = 1;
+                    k.info.lastUpdateStatus = 'sent';
+                    k.info.lastUpdateMessage = `Sent v${meta.version} update command...`;
+                } else {
+                    k.queuedCommand = cmdObj;
+                    k.info.lastUpdateStatus = 'queued';
+                    k.info.lastUpdateMessage = `Queued v${meta.version} for next check-in.`;
+                }
+                k.info.lastUpdateAt = new Date().toISOString();
+                scheduleSaveKiosks();
+                const label = k.info.customLabel || k.info.kioskName || k.info.machineName;
+                logEvent('command', label, `${deliveredInstantly ? 'Delivered' : 'Queued'} KioskBiz v${meta.version} 1-click app update.`);
+            }
+
+            return sendJson(res, 200, {
+                success: true,
+                instant: deliveredInstantly > 0,
+                message: deliveredInstantly > 0
+                    ? `Update v${meta.version} pushed live! Kiosk(s) will show Maintenance Mode and restart automatically.`
+                    : `Update v${meta.version} queued for next check-in.`
+            });
         }
 
         // GET /api/admin/events

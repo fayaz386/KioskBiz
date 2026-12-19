@@ -50,6 +50,7 @@
                     <button class="nav-tab active" data-tab="dashboard">Dashboard</button>
                     <button class="nav-tab" data-tab="livewall">Live Wall</button>
                     <button class="nav-tab" data-tab="usage">Usage History</button>
+                    <button class="nav-tab" data-tab="updates">Updates &amp; Maint.</button>
                     <button class="nav-tab" data-tab="events">Activity Log</button>
                     <button class="nav-tab" data-tab="setup">Connect Kiosk &amp; Settings</button>
                 </nav>
@@ -271,6 +272,97 @@
                 </div>
             </section>
 
+            <!-- TAB 2C: UPDATES & MAINTENANCE MODE -->
+            <section id="tab-updates" class="hidden">
+                <div class="two-col" style="margin-bottom:20px;">
+                    <!-- Card 1: Maintenance Mode Controls -->
+                    <div class="card" style="margin-bottom:0;">
+                        <div class="card-header">
+                            <h2>🛠️ Maintenance Mode Screen</h2>
+                            <span style="font-size:12px; color:#94a3b8;">Locks screen &amp; notifies guests</span>
+                        </div>
+                        <div style="padding:20px;">
+                            <div class="form-group">
+                                <label for="selMaintTarget">Target Kiosk</label>
+                                <select id="selMaintTarget">
+                                    <option value="ALL">ALL Kiosks</option>
+                                </select>
+                            </div>
+                            <div class="form-group">
+                                <label for="txtMaintMessage">On-Screen Maintenance Message</label>
+                                <textarea id="txtMaintMessage" rows="3">Maintenance Mode. Not currently available. Sorry for Inconvenience.</textarea>
+                            </div>
+                            <div style="display:flex; gap:10px; flex-wrap:wrap;">
+                                <button type="button" class="btn btn-amber" onclick="setMaintenanceModeFromPanel(true)">🛠️ Turn Maintenance ON</button>
+                                <button type="button" class="btn btn-green" onclick="setMaintenanceModeFromPanel(false)">✓ Turn Maintenance OFF</button>
+                            </div>
+                            <div style="font-size:12px; color:#94a3b8; margin-top:12px;">
+                                Guests cannot dismiss the Maintenance screen. Admins can still unlock locally via <code>Ctrl+Shift+Alt+K</code> or triple-clicking the bottom-right corner.
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Card 2: Upload KioskBiz Update Zip -->
+                    <div class="card" style="margin-bottom:0;">
+                        <div class="card-header">
+                            <h2>📦 Upload KioskBiz Update Package (.zip)</h2>
+                            <span id="lblCurrentPkgBadge" class="badge badge-unlocked">No Package Uploaded</span>
+                        </div>
+                        <div style="padding:20px;">
+                            <div id="pkgCurrentInfo" class="cfg-box" style="margin-bottom:14px; font-size:12px; color:#cbd5e1;">
+                                No update package uploaded yet. Zip the contents of your <code>publish</code> folder and upload it below.
+                            </div>
+                            <div class="cfg-grid-2">
+                                <div class="form-group">
+                                    <label for="txtUploadVersion">Version Label</label>
+                                    <input type="text" id="txtUploadVersion" value="2.5.0" placeholder="e.g. 2.5.0">
+                                </div>
+                                <div class="form-group">
+                                    <label for="fileUpdateZip">Update Zip File (<code>.zip</code>)</label>
+                                    <input type="file" id="fileUpdateZip" accept=".zip" style="padding:7px; background:#0f172a; border:1px solid #293548; border-radius:8px; color:#e2e8f0; width:100%;">
+                                </div>
+                            </div>
+                            <div class="form-group">
+                                <label for="txtUploadNotes">Release Notes (optional)</label>
+                                <input type="text" id="txtUploadNotes" placeholder="e.g. Usage history + Maintenance Mode">
+                            </div>
+                            <button type="button" class="btn btn-primary" id="btnUploadUpdateZip" onclick="uploadUpdatePackage()">⬆ Upload Update Package to Portal</button>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Card 3: Fleet Versions & 1-Click Deploy Table -->
+                <div class="card">
+                    <div class="card-header">
+                        <div>
+                            <h2>Fleet App Versions &amp; 1-Click Remote Deploy</h2>
+                            <div style="font-size:12px; color:#94a3b8; margin-top:2px;">Kiosks running <strong>v2.5.0+</strong> automatically display Maintenance Mode, download the uploaded zip, swap files, and restart.</div>
+                        </div>
+                        <div class="toolbar-group">
+                            <button class="btn btn-outline btn-sm" onclick="fetchKiosks(true); fetchUpdatePackageInfo();">↻ Refresh</button>
+                            <button class="btn btn-green btn-sm" onclick="pushAppUpdate('ALL')">🚀 Update ALL Kiosks</button>
+                        </div>
+                    </div>
+                    <div class="table-wrap">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>Kiosk</th>
+                                    <th>Status</th>
+                                    <th>Current Version</th>
+                                    <th>Maintenance</th>
+                                    <th>Last Update Status</th>
+                                    <th>Actions</th>
+                                </tr>
+                            </thead>
+                            <tbody id="updatesTableBody">
+                                <tr><td colspan="6" style="text-align:center; padding:24px; color:#94a3b8;">Loading kiosks...</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </section>
+
             <!-- TAB 3: ACTIVITY LOG -->
             <section id="tab-events" class="hidden">
                 <div class="card">
@@ -419,7 +511,9 @@
                         <div class="control-grid">
                             <button class="btn btn-amber btn-sm" onclick="sendLiveCommand('reset_session')">Reset Session</button>
                             <button class="btn btn-outline btn-sm" onclick="sendLiveCommand('show_screensaver')">Screensaver</button>
+                            <button class="btn btn-amber btn-sm" id="btnLiveMaintToggle" onclick="toggleLiveMaintenance()">Maintenance</button>
                             <button class="btn btn-primary btn-sm" onclick="openConfigForLiveKiosk()">Edit Config</button>
+                            <button class="btn btn-outline btn-sm" onclick="pushLiveAppUpdate()">Push Update</button>
                             <button class="btn btn-red btn-sm" onclick="sendLiveCommand('restart_app')">Restart App</button>
                         </div>
                         <button class="btn btn-red btn-sm btn-full" style="margin-top:8px;" onclick="sendLiveCommand('restart_pc')">Reboot Computer</button>

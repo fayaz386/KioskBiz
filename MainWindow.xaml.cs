@@ -42,6 +42,8 @@ namespace KioskBiz
         private int _secretClickCount = 0;
         private DispatcherTimer? _idleTimer;
         private ScreenSaverWindow? _screenSaverWindow;
+        private MaintenanceWindow? _maintenanceWindow;
+        private bool _isSelfUpdating = false;
         private DateTime? _guestSessionStartedUtc = null;
 
         public MainWindow()
@@ -105,6 +107,7 @@ namespace KioskBiz
             _centralService.RemoteCommandReceived += CentralService_RemoteCommandReceived;
             _centralService.RemoteNavigateRequested += CentralService_RemoteNavigateRequested;
             _centralService.RemoteConfigReceived += CentralService_RemoteConfigReceived;
+            _centralService.RemoteSelfUpdateRequested += CentralService_RemoteSelfUpdateRequested;
             _centralService.Start(_settings);
 
             ApplyConfiguration();
@@ -122,7 +125,7 @@ namespace KioskBiz
         private void IdleTimer_Tick(object? sender, EventArgs e)
         {
             if (!_settings.EnableScreenSaver) return;
-            if (_screenSaverWindow != null) return; // Already displaying screensaver
+            if (_screenSaverWindow != null || _maintenanceWindow != null || _isSelfUpdating) return;
 
             // Do not display screensaver if Admin account is currently logged on
             if (DriveSecurityHelper.IsAdminUserLoggedOn()) return;
@@ -267,8 +270,59 @@ namespace KioskBiz
                 DriveSecurityHelper.SetExternalBrowserDownloadsBlocked(_settings.BlockBrowserDownloads);
             }
 
+            // Apply Maintenance Mode overlay state
+            if (_settings.MaintenanceModeEnabled && !_isSelfUpdating)
+            {
+                ShowMaintenanceOverlay(_settings.MaintenanceMessage, null);
+            }
+            else if (!_settings.MaintenanceModeEnabled && !_isSelfUpdating)
+            {
+                HideMaintenanceOverlay();
+            }
+
             // Start/Update Central Management Sync
             _centralService?.Start(_settings);
+        }
+
+        private void ShowMaintenanceOverlay(string? customMessage, string? subStatus)
+        {
+            if (_screenSaverWindow != null)
+            {
+                try { _screenSaverWindow.Close(); } catch { }
+                _screenSaverWindow = null;
+            }
+
+            _processSupervisor.CloseAllTrackedProcesses();
+
+            if (_maintenanceWindow == null)
+            {
+                _maintenanceWindow = new MaintenanceWindow(_settings, customMessage, subStatus)
+                {
+                    Owner = IsLoaded ? this : null,
+                    WindowStartupLocation = WindowStartupLocation.CenterScreen
+                };
+                _maintenanceWindow.AdminAccessRequested += (s, e) => PromptForAdminAccess();
+                _maintenanceWindow.Show();
+            }
+            else
+            {
+                _maintenanceWindow.UpdateContent(_settings, customMessage, subStatus);
+                _maintenanceWindow.Activate();
+            }
+
+            _centralService?.UpdateKioskState("Maintenance Mode", false);
+        }
+
+        private void HideMaintenanceOverlay()
+        {
+            if (_maintenanceWindow != null)
+            {
+                try { _maintenanceWindow.AllowAndClose(); } catch { }
+                _maintenanceWindow = null;
+                _centralService?.UpdateKioskState(TabApps.IsChecked == true ? "Applications" : "Web Browser", _screenSaverWindow != null);
+                Activate();
+                Focus();
+            }
         }
 
         private void TabBrowser_Checked(object sender, RoutedEventArgs e)
@@ -340,9 +394,9 @@ namespace KioskBiz
 
         private void Window_Closing(object sender, System.ComponentModel.CancelEventArgs e)
         {
-            if (_settings.LockdownModeEnabled && !DriveSecurityHelper.IsAdminUserLoggedOn())
+            if (!_isSelfUpdating && _settings.LockdownModeEnabled && !DriveSecurityHelper.IsAdminUserLoggedOn())
             {
-                e.Cancel = true; // Prevent closing in Kiosk mode unless initiated by Admin
+                e.Cancel = true; // Prevent closing in Kiosk mode unless initiated by Admin or self-updater
             }
         }
 
@@ -494,16 +548,106 @@ namespace KioskBiz
                 ApplyConfiguration(navigateHome: false);
             });
         }
+
+        private void CentralService_RemoteSelfUpdateRequested(object? sender, (string Version, string Sha256) info)
+        {
+            Dispatcher.Invoke(async () =>
+            {
+                if (_isSelfUpdating) return;
+                _isSelfUpdating = true;
+
+                try
+                {
+                    string versionLabel = string.IsNullOrWhiteSpace(info.Version) ? "latest" : $"v{info.Version}";
+                    ShowMaintenanceOverlay(
+                        _settings.MaintenanceMessage,
+                        $"Installing KioskBiz update ({versionLabel})... Please wait a moment.");
+
+                    if (_centralService != null)
+                    {
+                        await _centralService.ReportUpdateStatusAsync("downloading", $"Downloading update ({versionLabel})...");
+                    }
+
+                    var result = await SelfUpdateService.DownloadAndStageUpdateAsync(
+                        _settings,
+                        info.Sha256,
+                        progress => Dispatcher.Invoke(() =>
+                        {
+                            ShowMaintenanceOverlay(_settings.MaintenanceMessage, progress);
+                        }));
+
+                    if (!result.Success || string.IsNullOrWhiteSpace(result.UpdaterScriptPath))
+                    {
+                        if (_centralService != null)
+                        {
+                            await _centralService.ReportUpdateStatusAsync("failed", result.Message);
+                        }
+                        _isSelfUpdating = false;
+                        if (!_settings.MaintenanceModeEnabled)
+                        {
+                            HideMaintenanceOverlay();
+                        }
+                        else
+                        {
+                            ShowMaintenanceOverlay(_settings.MaintenanceMessage, null);
+                        }
+                        return;
+                    }
+
+                    if (_centralService != null)
+                    {
+                        await _centralService.ReportUpdateStatusAsync("installing", $"Update ({versionLabel}) verified. Restarting KioskBiz to apply...");
+                        await _centralService.FlushUsageLogsAsync();
+                    }
+
+                    // Close guest apps & hand off to hidden updater script, then exit cleanly
+                    _processSupervisor.CloseAllTrackedProcesses();
+                    _keyboardHook.EnableLockdown(false);
+
+                    if (SelfUpdateService.LaunchUpdaterScript(result.UpdaterScriptPath))
+                    {
+                        _maintenanceWindow?.AllowAndClose();
+                        _maintenanceWindow = null;
+                        Application.Current.Shutdown();
+                        return;
+                    }
+                    else
+                    {
+                        if (_centralService != null)
+                        {
+                            await _centralService.ReportUpdateStatusAsync("failed", "Failed to start updater PowerShell script.");
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    if (_centralService != null)
+                    {
+                        await _centralService.ReportUpdateStatusAsync("failed", ex.Message);
+                    }
+                }
+
+                _isSelfUpdating = false;
+                if (!_settings.MaintenanceModeEnabled)
+                {
+                    HideMaintenanceOverlay();
+                }
+            });
+        }
         #endregion
 
         protected override void OnClosed(EventArgs e)
         {
             _idleTimer?.Stop();
+            try { _maintenanceWindow?.AllowAndClose(); } catch { }
             _centralService?.Dispose();
             _keyboardHook.Dispose();
             _processSupervisor.SetDriveBlockActive(false);
-            DriveSecurityHelper.SetDriveAccessBlocked(false, out _);
-            TaskbarSecurityHelper.SetTaskbarVisible(true);
+            if (!_isSelfUpdating)
+            {
+                DriveSecurityHelper.SetDriveAccessBlocked(false, out _);
+                TaskbarSecurityHelper.SetTaskbarVisible(true);
+            }
             base.OnClosed(e);
         }
     }
