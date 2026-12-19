@@ -10,10 +10,12 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const CONFIG_FILE = path.join(DATA_DIR, 'portal_config.json');
 const KIOSKS_FILE = path.join(DATA_DIR, 'kiosks.json');
 const EVENTS_FILE = path.join(DATA_DIR, 'events.json');
+const USAGE_FILE = path.join(DATA_DIR, 'usage_history.json');
 const SCREENS_DIR = path.join(DATA_DIR, 'screens');
 
 const MAX_SCREEN_BYTES = 3 * 1024 * 1024; // 3 MB safety limit
 const MAX_EVENTS = 250;
+const MAX_USAGE_LOGS = 5000;
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 
 if (!fs.existsSync(DATA_DIR)) {
@@ -111,6 +113,7 @@ const screenFrames = new Map(); // kioskId -> { buffer: Buffer, updatedAt: numbe
 const kioskSseClients = new Map(); // kioskId -> ServerResponse (persistent SSE stream for instant Live View & commands)
 const sessions = new Map(); // token -> { username, expiresAt }
 let events = [];
+let usageLogs = [];
 
 function pushSseToKiosk(kioskId, eventName, payloadObj) {
     const client = kioskSseClients.get(kioskId);
@@ -188,6 +191,196 @@ function loadPersistedData() {
     } catch (e) {
         console.error('Error loading events.json:', e.message);
     }
+
+    try {
+        if (fs.existsSync(USAGE_FILE)) {
+            const arr = JSON.parse(fs.readFileSync(USAGE_FILE, 'utf8'));
+            if (Array.isArray(arr)) usageLogs = arr.slice(0, MAX_USAGE_LOGS);
+        }
+    } catch (e) {
+        console.error('Error loading usage_history.json:', e.message);
+    }
+}
+
+let saveUsageTimer = null;
+function scheduleSaveUsageLogs() {
+    if (saveUsageTimer) return;
+    saveUsageTimer = setTimeout(() => {
+        saveUsageTimer = null;
+        try {
+            fs.writeFileSync(USAGE_FILE, JSON.stringify(usageLogs, null, 2), 'utf8');
+        } catch (e) {
+            console.error('Error saving usage_history.json:', e.message);
+        }
+    }, 1000);
+}
+
+const VALID_USAGE_TYPES = new Set([
+    'session_start',
+    'session_end',
+    'site_visit',
+    'site_blocked',
+    'download_blocked',
+    'app_launch',
+    'print'
+]);
+
+function recordKioskUsageBatch(kioskId, kioskName, hotelName, entries) {
+    if (!Array.isArray(entries) || entries.length === 0) return 0;
+    let added = 0;
+    const normalized = [];
+
+    for (const raw of entries) {
+        if (!raw || typeof raw !== 'object') continue;
+        const type = String(raw.type || '').trim().toLowerCase();
+        if (!VALID_USAGE_TYPES.has(type)) continue;
+
+        const parsedTime = Date.parse(raw.timestamp || '');
+        const timestamp = Number.isFinite(parsedTime) ? new Date(parsedTime).toISOString() : new Date().toISOString();
+        const domain = String(raw.domain || '').trim().slice(0, 120);
+        const detail = String(raw.detail || '').trim().slice(0, 260);
+        const durationSeconds = Math.max(0, Math.min(86400, parseInt(raw.durationSeconds || 0, 10) || 0));
+
+        normalized.push({
+            id: crypto.randomBytes(6).toString('hex'),
+            timestamp,
+            kioskId,
+            kioskName: kioskName || 'Unknown Kiosk',
+            hotelName: hotelName || '',
+            type,
+            domain,
+            detail,
+            durationSeconds
+        });
+        added++;
+    }
+
+    if (added > 0) {
+        // Keep newest first
+        normalized.sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp));
+        usageLogs = [...normalized, ...usageLogs]
+            .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))
+            .slice(0, MAX_USAGE_LOGS);
+        scheduleSaveUsageLogs();
+    }
+    return added;
+}
+
+function filterUsageLogs(queryParams) {
+    const kioskId = String(queryParams.get('kioskId') || '').trim();
+    const type = String(queryParams.get('type') || '').trim().toLowerCase();
+    const days = parseInt(queryParams.get('days') || '0', 10) || 0;
+    const q = String(queryParams.get('q') || '').trim().toLowerCase();
+    const cutoffMs = days > 0 ? (Date.now() - days * 24 * 60 * 60 * 1000) : 0;
+
+    return usageLogs.filter(entry => {
+        if (kioskId && kioskId !== 'ALL' && entry.kioskId !== kioskId) return false;
+        if (type && type !== 'all') {
+            if (type === 'sessions' && entry.type !== 'session_start' && entry.type !== 'session_end') return false;
+            else if (type === 'blocked' && entry.type !== 'site_blocked' && entry.type !== 'download_blocked') return false;
+            else if (type !== 'sessions' && type !== 'blocked' && entry.type !== type) return false;
+        }
+        if (cutoffMs > 0 && Date.parse(entry.timestamp) < cutoffMs) return false;
+        if (q) {
+            const hay = `${entry.kioskName} ${entry.hotelName} ${entry.type} ${entry.domain} ${entry.detail}`.toLowerCase();
+            if (!hay.includes(q)) return false;
+        }
+        return true;
+    });
+}
+
+function buildUsageSummary(filteredLogs) {
+    let totalSessions = 0;
+    let totalSessionStarts = 0;
+    let totalSessionDurationSec = 0;
+    let totalSiteVisits = 0;
+    let totalAppLaunches = 0;
+    let totalPrints = 0;
+    let totalBlocked = 0;
+
+    const domainCounts = new Map();
+    const appCounts = new Map();
+    const kioskStats = new Map();
+
+    for (const item of filteredLogs) {
+        const kKey = item.kioskId || item.kioskName;
+        if (!kioskStats.has(kKey)) {
+            kioskStats.set(kKey, {
+                kioskId: item.kioskId,
+                kioskName: item.kioskName,
+                sessions: 0,
+                visits: 0,
+                apps: 0,
+                prints: 0,
+                blocked: 0
+            });
+        }
+        const ks = kioskStats.get(kKey);
+
+        if (item.type === 'session_end') {
+            totalSessions++;
+            totalSessionDurationSec += (item.durationSeconds || 0);
+            ks.sessions++;
+        } else if (item.type === 'session_start') {
+            totalSessionStarts++;
+        } else if (item.type === 'site_visit') {
+            totalSiteVisits++;
+            ks.visits++;
+            if (item.domain) {
+                domainCounts.set(item.domain, (domainCounts.get(item.domain) || 0) + 1);
+            }
+        } else if (item.type === 'app_launch') {
+            totalAppLaunches++;
+            ks.apps++;
+            if (item.detail) {
+                appCounts.set(item.detail, (appCounts.get(item.detail) || 0) + 1);
+            }
+        } else if (item.type === 'print') {
+            totalPrints++;
+            ks.prints++;
+        } else if (item.type === 'site_blocked' || item.type === 'download_blocked') {
+            totalBlocked++;
+            ks.blocked++;
+        }
+    }
+
+    const effectiveSessions = Math.max(totalSessions, totalSessionStarts);
+    const avgSessionSeconds = totalSessions > 0 ? Math.round(totalSessionDurationSec / totalSessions) : 0;
+
+    const topDomains = Array.from(domainCounts.entries())
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 10)
+        .map(([domain, count]) => ({ domain, count }));
+
+    const topApps = Array.from(appCounts.entries())
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 10)
+        .map(([name, count]) => ({ name, count }));
+
+    const byKiosk = Array.from(kioskStats.values())
+        .sort((a, b) => (b.sessions + b.visits + b.apps) - (a.sessions + a.visits + a.apps));
+
+    return {
+        totalEntries: filteredLogs.length,
+        totalSessions: effectiveSessions,
+        completedSessions: totalSessions,
+        avgSessionSeconds,
+        totalSiteVisits,
+        totalAppLaunches,
+        totalPrints,
+        totalBlocked,
+        topDomains,
+        topApps,
+        byKiosk
+    };
+}
+
+function csvEscape(val) {
+    const str = String(val ?? '');
+    if (/[",\r\n]/.test(str)) {
+        return '"' + str.replace(/"/g, '""') + '"';
+    }
+    return str;
 }
 
 let saveKiosksTimer = null;
@@ -545,6 +738,11 @@ const server = http.createServer(async (req, res) => {
                     lastSeen: new Date(now).toISOString()
                 };
 
+                // Ingest any batched usage logs piggybacked on the heartbeat (0 extra HTTP requests!)
+                if (Array.isArray(payload.usageLogs) && payload.usageLogs.length > 0) {
+                    recordKioskUsageBatch(kioskId, displayName, existing.info.hotelName, payload.usageLogs);
+                }
+
                 // Save embedded JPEG screenshot directly from the single heartbeat request
                 if (typeof payload.screenshotBase64 === 'string' && payload.screenshotBase64.length > 100) {
                     try {
@@ -589,6 +787,27 @@ const server = http.createServer(async (req, res) => {
             } catch (err) {
                 return sendJson(res, 400, { success: false, error: err.message });
             }
+        }
+    }
+
+    // Kiosk Batched Usage Log Upload (flushed on session end or on-demand from portal)
+    if (req.method === 'POST' && pathname === '/api/kiosk/usage') {
+        if (!isKioskAuthorized(req)) {
+            return sendJson(res, 401, { success: false, error: 'Unauthorized kiosk key' });
+        }
+        try {
+            const body = await readJsonBody(req, 1024 * 1024);
+            const kioskId = String(body.kioskId || '').trim();
+            if (!kioskId) {
+                return sendJson(res, 400, { success: false, error: 'kioskId is required' });
+            }
+            const k = kiosks.get(kioskId);
+            const label = k?.info?.customLabel || body.kioskName || k?.info?.kioskName || k?.info?.machineName || 'Unknown Kiosk';
+            const hotel = body.hotelName || k?.info?.hotelName || '';
+            const count = recordKioskUsageBatch(kioskId, label, hotel, body.logs || []);
+            return sendJson(res, 200, { success: true, recorded: count });
+        } catch (err) {
+            return sendJson(res, 400, { success: false, error: err.message });
         }
     }
 
@@ -952,6 +1171,62 @@ const server = http.createServer(async (req, res) => {
         // GET /api/admin/events
         if (req.method === 'GET' && pathname === '/api/admin/events') {
             return sendJson(res, 200, events);
+        }
+
+        // GET /api/admin/usage (filtered usage history + summary analytics)
+        if (req.method === 'GET' && pathname === '/api/admin/usage') {
+            const filtered = filterUsageLogs(query);
+            const summary = buildUsageSummary(filtered);
+            const limit = Math.max(50, Math.min(1000, parseInt(query.get('limit') || '300', 10) || 300));
+            return sendJson(res, 200, {
+                summary,
+                logs: filtered.slice(0, limit)
+            });
+        }
+
+        // GET /api/admin/usage/export (CSV download for Excel)
+        if (req.method === 'GET' && pathname === '/api/admin/usage/export') {
+            const filtered = filterUsageLogs(query);
+            const header = ['Timestamp', 'Kiosk', 'Hotel', 'Event Type', 'Domain / Category', 'Details', 'Duration (s)'];
+            const rows = [header.join(',')];
+            for (const item of filtered) {
+                rows.push([
+                    csvEscape(item.timestamp),
+                    csvEscape(item.kioskName),
+                    csvEscape(item.hotelName),
+                    csvEscape(item.type),
+                    csvEscape(item.domain),
+                    csvEscape(item.detail),
+                    csvEscape(item.durationSeconds || '')
+                ].join(','));
+            }
+            const csv = '\uFEFF' + rows.join('\r\n');
+            res.writeHead(200, {
+                'Content-Type': 'text/csv; charset=utf-8',
+                'Content-Disposition': `attachment; filename="kioskbiz_usage_${new Date().toISOString().slice(0, 10)}.csv"`,
+                'Cache-Control': 'no-store'
+            });
+            res.end(csv);
+            return;
+        }
+
+        // POST /api/admin/usage/flush (asks online kiosks to flush buffered usage logs immediately via SSE)
+        if (req.method === 'POST' && pathname === '/api/admin/usage/flush') {
+            let pushedCount = 0;
+            for (const [id] of kiosks.entries()) {
+                if (pushSseToKiosk(id, 'flush_usage', { requestedAt: Date.now() })) {
+                    pushedCount++;
+                }
+            }
+            return sendJson(res, 200, { success: true, pushedCount });
+        }
+
+        // DELETE /api/admin/usage (clear stored usage history)
+        if (req.method === 'DELETE' && pathname === '/api/admin/usage') {
+            usageLogs = [];
+            try { fs.writeFileSync(USAGE_FILE, '[]', 'utf8'); } catch { }
+            logEvent('system', 'Portal', 'Usage history log cleared by admin.');
+            return sendJson(res, 200, { success: true });
         }
 
         // GET /api/admin/settings

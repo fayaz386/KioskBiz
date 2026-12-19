@@ -327,6 +327,42 @@ tr:hover td { background: rgba(255, 255, 255, 0.02); }
 .badge-idle { background: rgba(139, 92, 246, 0.2); color: #c4b5fd; }
 .badge-locked { background: rgba(245, 158, 11, 0.18); color: #fbbf24; }
 .badge-unlocked { background: rgba(148, 163, 184, 0.18); color: #cbd5e1; }
+.badge-info { background: rgba(59, 130, 246, 0.2); color: #93c5fd; }
+
+.domain-bar-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 9px;
+    font-size: 13px;
+}
+.domain-bar-label {
+    width: 170px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: #e2e8f0;
+    font-weight: 600;
+}
+.domain-bar-track {
+    flex: 1;
+    height: 8px;
+    background: #0f172a;
+    border-radius: 999px;
+    overflow: hidden;
+}
+.domain-bar-fill {
+    height: 100%;
+    background: linear-gradient(90deg, #3b82f6, #10b981);
+    border-radius: 999px;
+}
+.domain-bar-count {
+    width: 44px;
+    text-align: right;
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 700;
+}
 
 .kiosk-name { font-weight: 700; font-size: 14px; color: #f8fafc; }
 .kiosk-meta { font-size: 11px; color: var(--muted); margin-top: 2px; }

@@ -136,7 +136,7 @@ document.querySelectorAll('.nav-tab').forEach(btn => {
 function switchTab(tab) {
     activeTab = tab;
     document.querySelectorAll('.nav-tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
-    ['dashboard', 'livewall', 'events', 'setup'].forEach(t => {
+    ['dashboard', 'livewall', 'usage', 'events', 'setup'].forEach(t => {
         document.getElementById(`tab-${t}`).classList.toggle('hidden', t !== tab);
     });
 
@@ -146,6 +146,10 @@ function switchTab(tab) {
         stopLiveWall();
     }
 
+    if (tab === 'usage') {
+        populateUsageKioskDropdown();
+        fetchUsageHistory();
+    }
     if (tab === 'events') fetchEvents();
     if (tab === 'setup') fetchSettings();
 }
@@ -948,6 +952,158 @@ async function submitConfigUpdate(pushToAll = false) {
         fetchKiosks();
     } catch (err) {
         showToast('Error pushing config: ' + err.message);
+    }
+}
+
+// ---------- Usage History & Analytics ----------
+
+let usageSearchDebounce = null;
+function debouncedFetchUsage() {
+    clearTimeout(usageSearchDebounce);
+    usageSearchDebounce = setTimeout(() => fetchUsageHistory(), 280);
+}
+
+function populateUsageKioskDropdown() {
+    const sel = document.getElementById('selUsageKiosk');
+    if (!sel) return;
+    const prev = sel.value || 'ALL';
+    sel.innerHTML = '<option value="ALL">All Kiosks</option>' +
+        kiosksData.map(k => `<option value="${escapeHtml(k.kioskId)}" ${k.kioskId === prev ? 'selected' : ''}>${escapeHtml(k.displayName)}</option>`).join('');
+}
+
+function formatDurationShort(sec) {
+    if (!sec || sec <= 0) return '—';
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return m > 0 ? `${m}m ${s}s` : `${s}s`;
+}
+
+function getUsageQueryParams() {
+    const params = new URLSearchParams();
+    const kioskId = document.getElementById('selUsageKiosk')?.value || 'ALL';
+    const days = document.getElementById('selUsageDays')?.value || '7';
+    const type = document.getElementById('selUsageType')?.value || 'all';
+    const q = (document.getElementById('txtUsageSearch')?.value || '').trim();
+    if (kioskId && kioskId !== 'ALL') params.set('kioskId', kioskId);
+    if (days && days !== '0') params.set('days', days);
+    if (type && type !== 'all') params.set('type', type);
+    if (q) params.set('q', q);
+    return params.toString();
+}
+
+async function syncAndFetchUsage() {
+    try {
+        showToast('Requesting latest buffered usage logs from online kiosks...');
+        await apiFetch('/api/admin/usage/flush', { method: 'POST' });
+        setTimeout(() => fetchUsageHistory(true), 1200);
+    } catch (err) {
+        fetchUsageHistory(false);
+    }
+}
+
+async function fetchUsageHistory(showNotice = false) {
+    try {
+        populateUsageKioskDropdown();
+        const qs = getUsageQueryParams();
+        const res = await apiFetch('/api/admin/usage' + (qs ? `?${qs}` : ''));
+        const data = await res.json();
+        const s = data.summary || {};
+        const logs = Array.isArray(data.logs) ? data.logs : [];
+
+        document.getElementById('uKpiSessions').textContent = s.totalSessions || 0;
+        document.getElementById('uKpiAvgDur').textContent = s.avgSessionSeconds > 0
+            ? `Avg session: ${formatDurationShort(s.avgSessionSeconds)}`
+            : 'Avg duration: —';
+        document.getElementById('uKpiVisits').textContent = s.totalSiteVisits || 0;
+        document.getElementById('uKpiAppsPrints').textContent = `${s.totalAppLaunches || 0} / ${s.totalPrints || 0}`;
+        document.getElementById('uKpiBlocked').textContent = s.totalBlocked || 0;
+
+        // Top Domains bar chart
+        const topWrap = document.getElementById('uTopDomains');
+        const topDomains = Array.isArray(s.topDomains) ? s.topDomains : [];
+        if (!topDomains.length) {
+            topWrap.innerHTML = '<div style="color:#94a3b8; font-size:13px;">No website visits recorded in this period.</div>';
+        } else {
+            const maxCnt = Math.max(1, topDomains[0].count);
+            topWrap.innerHTML = topDomains.map(d => {
+                const pct = Math.max(6, Math.round((d.count / maxCnt) * 100));
+                return `<div class="domain-bar-row">
+                    <span class="domain-bar-label" title="${escapeHtml(d.domain)}">${escapeHtml(d.domain)}</span>
+                    <div class="domain-bar-track"><div class="domain-bar-fill" style="width:${pct}%;"></div></div>
+                    <span class="domain-bar-count">${d.count}</span>
+                </div>`;
+            }).join('');
+        }
+
+        // Breakdown by Kiosk
+        const byKioskBody = document.getElementById('uByKioskBody');
+        const byKiosk = Array.isArray(s.byKiosk) ? s.byKiosk : [];
+        if (!byKiosk.length) {
+            byKioskBody.innerHTML = '<tr><td colspan="6" style="text-align:center; padding:20px; color:#94a3b8;">No usage data in this period.</td></tr>';
+        } else {
+            byKioskBody.innerHTML = byKiosk.map(row => `<tr>
+                <td><strong>${escapeHtml(row.kioskName)}</strong></td>
+                <td>${row.sessions}</td>
+                <td>${row.visits}</td>
+                <td>${row.apps}</td>
+                <td>${row.prints}</td>
+                <td>${row.blocked > 0 ? `<span style="color:#f87171; font-weight:700;">${row.blocked}</span>` : '0'}</td>
+            </tr>`).join('');
+        }
+
+        // Chronological Log Table
+        const tbody = document.getElementById('usageTableBody');
+        if (!logs.length) {
+            tbody.innerHTML = '<tr><td colspan="5" style="text-align:center; padding:28px; color:#94a3b8;">No matching usage history yet.</td></tr>';
+        } else {
+            const badgeMap = {
+                session_start: { label: 'SESSION START', cls: 'badge-online' },
+                session_end: { label: 'SESSION END', cls: 'badge-unlocked' },
+                site_visit: { label: 'WEBSITE', cls: 'badge-info' },
+                app_launch: { label: 'APP LAUNCH', cls: 'badge-idle' },
+                print: { label: 'PRINT', cls: 'badge-locked' },
+                site_blocked: { label: 'SITE BLOCKED', cls: 'badge-offline' },
+                download_blocked: { label: 'DL BLOCKED', cls: 'badge-offline' }
+            };
+
+            tbody.innerHTML = logs.map(ev => {
+                const meta = badgeMap[ev.type] || { label: (ev.type || '').toUpperCase(), cls: 'badge-unlocked' };
+                const durSuffix = ev.type === 'session_end' && ev.durationSeconds > 0
+                    ? ` · <strong>${formatDurationShort(ev.durationSeconds)}</strong>`
+                    : '';
+                const detailHtml = (ev.type === 'site_visit' && /^https?:\/\//i.test(ev.detail || ''))
+                    ? `<a href="${escapeHtml(ev.detail)}" target="_blank" style="color:#60a5fa; text-decoration:none;">${escapeHtml(ev.detail)}</a>`
+                    : `${escapeHtml(ev.detail || '—')}${durSuffix}`;
+
+                return `<tr>
+                    <td style="white-space:nowrap; color:#94a3b8; font-size:12px;">${new Date(ev.timestamp).toLocaleString()}</td>
+                    <td><strong>${escapeHtml(ev.kioskName)}</strong></td>
+                    <td><span class="badge ${meta.cls}">${meta.label}</span></td>
+                    <td style="color:#cbd5e1;">${escapeHtml(ev.domain || '—')}</td>
+                    <td style="max-width:440px; word-break:break-word;">${detailHtml}</td>
+                </tr>`;
+            }).join('');
+        }
+
+        if (showNotice) showToast('Usage history synced and refreshed.');
+    } catch (err) {
+        console.error('Error loading usage history:', err);
+    }
+}
+
+function exportUsageCsv() {
+    const qs = getUsageQueryParams();
+    window.location.href = '/api/admin/usage/export' + (qs ? `?${qs}` : '');
+}
+
+async function clearUsageHistory() {
+    if (!confirm('Clear ALL stored usage history logs on the portal? This cannot be undone.')) return;
+    try {
+        await apiFetch('/api/admin/usage', { method: 'DELETE' });
+        showToast('Usage history cleared.');
+        fetchUsageHistory();
+    } catch (err) {
+        showToast('Failed to clear history: ' + err.message);
     }
 }
 

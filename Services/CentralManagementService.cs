@@ -15,6 +15,15 @@ using KioskBiz.Models;
 
 namespace KioskBiz.Services
 {
+    public class UsageLogEntry
+    {
+        public string timestamp { get; set; } = DateTime.UtcNow.ToString("o");
+        public string type { get; set; } = string.Empty; // session_start | session_end | site_visit | site_blocked | download_blocked | app_launch | print
+        public string domain { get; set; } = string.Empty;
+        public string detail { get; set; } = string.Empty;
+        public int durationSeconds { get; set; } = 0;
+    }
+
     public class HeartbeatPayload
     {
         public string kioskId { get; set; } = string.Empty;
@@ -48,8 +57,9 @@ namespace KioskBiz.Services
         public bool enableScreenSaver { get; set; } = true;
         public int uptimeMinutes { get; set; }
         public int memoryUsageMb { get; set; }
-        public string version { get; set; } = "2.3.0";
+        public string version { get; set; } = "2.4.0";
         public string? screenshotBase64 { get; set; }
+        public List<UsageLogEntry>? usageLogs { get; set; }
     }
 
     public class ServerResponse
@@ -75,6 +85,9 @@ namespace KioskBiz.Services
         private DateTime _liveViewActiveUntilUtc = DateTime.MinValue;
         private int _heartbeatInFlight = 0;
         private int _screenUploadInFlight = 0;
+        private int _usageFlushInFlight = 0;
+        private readonly object _usageLock = new object();
+        private readonly List<UsageLogEntry> _pendingUsageLogs = new List<UsageLogEntry>();
         private CancellationTokenSource? _sseCts;
 
         public string LastConnectionStatus { get; private set; } = "Not connected yet";
@@ -266,6 +279,12 @@ namespace KioskBiz.Services
                     return;
                 }
 
+                if (eventName.Equals("flush_usage", StringComparison.OrdinalIgnoreCase))
+                {
+                    Task.Run(async () => await FlushUsageLogsAsync());
+                    return;
+                }
+
                 if (eventName.Equals("command", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(jsonData))
                 {
                     using var doc = JsonDocument.Parse(jsonData);
@@ -297,6 +316,157 @@ namespace KioskBiz.Services
                 _activeTab = activeTab;
             }
             _isScreenSaverActive = isScreenSaverActive;
+        }
+
+        public static string ExtractDomainFromUrl(string url)
+        {
+            if (string.IsNullOrWhiteSpace(url)) return string.Empty;
+            if (Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri) && !string.IsNullOrWhiteSpace(uri.Host))
+            {
+                string host = uri.Host.ToLowerInvariant();
+                if (host.StartsWith("www.")) host = host.Substring(4);
+                return host;
+            }
+            return string.Empty;
+        }
+
+        private static string SanitizeUrlForLog(string url)
+        {
+            if (string.IsNullOrWhiteSpace(url)) return string.Empty;
+            string clean = url.Trim();
+            if (Uri.TryCreate(clean, UriKind.Absolute, out var uri))
+            {
+                // Keep scheme + host + path (strips query tokens/sensitive form params for guest privacy)
+                string basePart = $"{uri.Scheme}://{uri.Host}{uri.AbsolutePath}";
+                return basePart.Length > 220 ? basePart.Substring(0, 220) + "..." : basePart;
+            }
+            return clean.Length > 220 ? clean.Substring(0, 220) + "..." : clean;
+        }
+
+        public void RecordUsageEvent(string type, string detail, string urlOrDomain = "", int durationSeconds = 0, bool flushSoon = false)
+        {
+            if (string.IsNullOrWhiteSpace(type)) return;
+
+            string domain = string.Empty;
+            if (!string.IsNullOrWhiteSpace(urlOrDomain))
+            {
+                domain = urlOrDomain.Contains("://") ? ExtractDomainFromUrl(urlOrDomain) : urlOrDomain.Trim().ToLowerInvariant();
+            }
+
+            string cleanDetail = (detail ?? string.Empty).Trim();
+            if (type == "site_visit" || type == "site_blocked" || type == "download_blocked" || type == "print")
+            {
+                if (cleanDetail.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                    cleanDetail.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+                {
+                    cleanDetail = SanitizeUrlForLog(cleanDetail);
+                }
+            }
+            if (cleanDetail.Length > 240) cleanDetail = cleanDetail.Substring(0, 240) + "...";
+
+            int count;
+            lock (_usageLock)
+            {
+                _pendingUsageLogs.Add(new UsageLogEntry
+                {
+                    timestamp = DateTime.UtcNow.ToString("o"),
+                    type = type,
+                    domain = domain,
+                    detail = cleanDetail,
+                    durationSeconds = Math.Max(0, durationSeconds)
+                });
+
+                if (_pendingUsageLogs.Count > 300)
+                {
+                    _pendingUsageLogs.RemoveRange(0, _pendingUsageLogs.Count - 300);
+                }
+                count = _pendingUsageLogs.Count;
+            }
+
+            if (flushSoon || count >= 25)
+            {
+                Task.Run(async () => await FlushUsageLogsAsync());
+            }
+        }
+
+        private List<UsageLogEntry> TakePendingUsageLogs()
+        {
+            lock (_usageLock)
+            {
+                if (_pendingUsageLogs.Count == 0) return new List<UsageLogEntry>();
+                var batch = new List<UsageLogEntry>(_pendingUsageLogs);
+                _pendingUsageLogs.Clear();
+                return batch;
+            }
+        }
+
+        private void RestorePendingUsageLogs(List<UsageLogEntry> batch)
+        {
+            if (batch == null || batch.Count == 0) return;
+            lock (_usageLock)
+            {
+                _pendingUsageLogs.InsertRange(0, batch);
+                if (_pendingUsageLogs.Count > 300)
+                {
+                    _pendingUsageLogs.RemoveRange(0, _pendingUsageLogs.Count - 300);
+                }
+            }
+        }
+
+        public async Task FlushUsageLogsAsync()
+        {
+            if (!_settings.CentralSyncEnabled || string.IsNullOrWhiteSpace(_settings.CentralServerUrl))
+                return;
+
+            if (Interlocked.CompareExchange(ref _usageFlushInFlight, 1, 0) != 0)
+                return;
+
+            List<UsageLogEntry> batch = TakePendingUsageLogs();
+            if (batch.Count == 0)
+            {
+                Interlocked.Exchange(ref _usageFlushInFlight, 0);
+                return;
+            }
+
+            try
+            {
+                string serverUrl = NormalizeServerUrl(_settings.CentralServerUrl);
+                string endpoint = $"{serverUrl}/api/kiosk/usage";
+
+                var payload = new
+                {
+                    kioskId = _settings.KioskId,
+                    kioskName = string.IsNullOrWhiteSpace(_settings.KioskDisplayName)
+                        ? Environment.MachineName
+                        : _settings.KioskDisplayName,
+                    hotelName = _settings.HotelName,
+                    logs = batch
+                };
+
+                using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
+                {
+                    Content = JsonContent.Create(payload)
+                };
+                request.Headers.Add("ngrok-skip-browser-warning", "true");
+                if (!string.IsNullOrWhiteSpace(_settings.CentralApiKey))
+                {
+                    request.Headers.Add("X-Kiosk-Key", _settings.CentralApiKey.Trim());
+                }
+
+                using var res = await HttpClient.SendAsync(request);
+                if (!res.IsSuccessStatusCode)
+                {
+                    RestorePendingUsageLogs(batch);
+                }
+            }
+            catch
+            {
+                RestorePendingUsageLogs(batch);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _usageFlushInFlight, 0);
+            }
         }
 
         public static string NormalizeServerUrl(string rawUrl)
@@ -368,6 +538,7 @@ namespace KioskBiz.Services
             if (Interlocked.CompareExchange(ref _heartbeatInFlight, 1, 0) != 0)
                 return;
 
+            List<UsageLogEntry>? usageBatch = null;
             try
             {
                 string serverUrl = NormalizeServerUrl(_settings.CentralServerUrl);
@@ -403,6 +574,7 @@ namespace KioskBiz.Services
 
                 bool isAdminSession = DriveSecurityHelper.IsAdminUserLoggedOn();
                 bool usbBlockedActual = UsbSecurityHelper.IsUsbStorageBlocked();
+                usageBatch = TakePendingUsageLogs();
 
                 var payload = new HeartbeatPayload
                 {
@@ -439,8 +611,9 @@ namespace KioskBiz.Services
                     enableScreenSaver = _settings.EnableScreenSaver,
                     uptimeMinutes = (int)(Environment.TickCount64 / 60000),
                     memoryUsageMb = memoryMb,
-                    version = "2.3.0",
-                    screenshotBase64 = screenshotBase64
+                    version = "2.4.0",
+                    screenshotBase64 = screenshotBase64,
+                    usageLogs = usageBatch.Count > 0 ? usageBatch : null
                 };
 
                 using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
@@ -465,17 +638,25 @@ namespace KioskBiz.Services
                         ProcessServerResponse(result);
                     }
                 }
-                else if (response.StatusCode == HttpStatusCode.Unauthorized)
-                {
-                    LastConnectionStatus = "Invalid Connection Key";
-                }
                 else
                 {
-                    LastConnectionStatus = $"HTTP {(int)response.StatusCode}";
+                    RestorePendingUsageLogs(usageBatch);
+                    if (response.StatusCode == HttpStatusCode.Unauthorized)
+                    {
+                        LastConnectionStatus = "Invalid Connection Key";
+                    }
+                    else
+                    {
+                        LastConnectionStatus = $"HTTP {(int)response.StatusCode}";
+                    }
                 }
             }
             catch (Exception ex)
             {
+                if (usageBatch != null && usageBatch.Count > 0)
+                {
+                    RestorePendingUsageLogs(usageBatch);
+                }
                 LastConnectionStatus = "Offline";
                 Debug.WriteLine($"[CentralManagementService] Sync error: {ex.Message}");
             }

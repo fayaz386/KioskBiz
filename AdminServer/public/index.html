@@ -49,6 +49,7 @@
                 <nav class="nav-tabs">
                     <button class="nav-tab active" data-tab="dashboard">Dashboard</button>
                     <button class="nav-tab" data-tab="livewall">Live Wall</button>
+                    <button class="nav-tab" data-tab="usage">Usage History</button>
                     <button class="nav-tab" data-tab="events">Activity Log</button>
                     <button class="nav-tab" data-tab="setup">Connect Kiosk &amp; Settings</button>
                 </nav>
@@ -161,6 +162,113 @@
                     </div>
                 </div>
                 <div id="liveWallGrid" class="wall-grid"></div>
+            </section>
+
+            <!-- TAB 2B: USAGE HISTORY -->
+            <section id="tab-usage" class="hidden">
+                <div class="kpi-grid">
+                    <div class="kpi-card">
+                        <div class="kpi-label">Guest Sessions</div>
+                        <div class="kpi-value" id="uKpiSessions">0</div>
+                        <div class="kpi-sub" id="uKpiAvgDur">Avg duration: —</div>
+                    </div>
+                    <div class="kpi-card green">
+                        <div class="kpi-label">Websites Visited</div>
+                        <div class="kpi-value" style="color:#34d399;" id="uKpiVisits">0</div>
+                        <div class="kpi-sub">Tracked browser navigations</div>
+                    </div>
+                    <div class="kpi-card purple">
+                        <div class="kpi-label">Apps Launched / Prints</div>
+                        <div class="kpi-value" style="color:#c4b5fd;" id="uKpiAppsPrints">0 / 0</div>
+                        <div class="kpi-sub">Guest apps &amp; print jobs</div>
+                    </div>
+                    <div class="kpi-card red">
+                        <div class="kpi-label">Security Blocks</div>
+                        <div class="kpi-value" style="color:#f87171;" id="uKpiBlocked">0</div>
+                        <div class="kpi-sub">Blocked sites &amp; downloads</div>
+                    </div>
+                </div>
+
+                <div class="two-col" style="margin-bottom:20px;">
+                    <div class="card" style="margin-bottom:0;">
+                        <div class="card-header">
+                            <h2>Top Visited Websites</h2>
+                            <span style="font-size:12px; color:#94a3b8;">Filtered period</span>
+                        </div>
+                        <div id="uTopDomains" style="padding:16px 20px;">
+                            <div style="color:#94a3b8; font-size:13px;">No website visits recorded yet.</div>
+                        </div>
+                    </div>
+
+                    <div class="card" style="margin-bottom:0;">
+                        <div class="card-header">
+                            <h2>Usage by Kiosk</h2>
+                            <span style="font-size:12px; color:#94a3b8;">Sessions · Visits · Apps · Prints</span>
+                        </div>
+                        <div class="table-wrap">
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>Kiosk</th>
+                                        <th>Sessions</th>
+                                        <th>Websites</th>
+                                        <th>Apps</th>
+                                        <th>Prints</th>
+                                        <th>Blocked</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="uByKioskBody">
+                                    <tr><td colspan="6" style="text-align:center; padding:20px; color:#94a3b8;">No usage data yet.</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="card">
+                    <div class="card-header">
+                        <h2>Guest Usage History Log</h2>
+                        <div class="toolbar-group">
+                            <select id="selUsageKiosk" class="filter-select" onchange="fetchUsageHistory()">
+                                <option value="ALL">All Kiosks</option>
+                            </select>
+                            <select id="selUsageDays" class="filter-select" onchange="fetchUsageHistory()">
+                                <option value="1">Last 24 Hours</option>
+                                <option value="7" selected>Last 7 Days</option>
+                                <option value="30">Last 30 Days</option>
+                                <option value="0">All Time</option>
+                            </select>
+                            <select id="selUsageType" class="filter-select" onchange="fetchUsageHistory()">
+                                <option value="all">All Events</option>
+                                <option value="sessions">Sessions Only</option>
+                                <option value="site_visit">Website Visits</option>
+                                <option value="app_launch">Apps Launched</option>
+                                <option value="print">Prints</option>
+                                <option value="blocked">Blocked Sites / Downloads</option>
+                            </select>
+                            <input type="text" id="txtUsageSearch" class="search-input" placeholder="Search domain, app, URL..." oninput="debouncedFetchUsage()">
+                            <button class="btn btn-primary btn-sm" onclick="syncAndFetchUsage()">↻ Sync Live</button>
+                            <button class="btn btn-green btn-sm" onclick="exportUsageCsv()">⬇ Export CSV</button>
+                            <button class="btn btn-red btn-sm" onclick="clearUsageHistory()">Clear</button>
+                        </div>
+                    </div>
+                    <div class="table-wrap">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>Time</th>
+                                    <th>Kiosk</th>
+                                    <th>Event</th>
+                                    <th>Domain / Category</th>
+                                    <th>Details</th>
+                                </tr>
+                            </thead>
+                            <tbody id="usageTableBody">
+                                <tr><td colspan="5" style="text-align:center; padding:28px; color:#94a3b8;">No usage history recorded yet. Usage logs arrive automatically on session end, scheduled check-in, or when you click Sync Live.</td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
             </section>
 
             <!-- TAB 3: ACTIVITY LOG -->

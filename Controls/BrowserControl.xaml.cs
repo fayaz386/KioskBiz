@@ -19,6 +19,14 @@ namespace KioskBiz.Controls
 
         public event EventHandler? ResetSessionRequested;
         public event EventHandler<string>? CurrentUrlChanged;
+        public event EventHandler<string>? SiteVisited;
+        public event EventHandler<(string Url, string Reason)>? SiteBlocked;
+        public event EventHandler<string>? DownloadBlocked;
+        public event EventHandler<string>? PrintRequested;
+
+        private string _lastLoggedUrl = string.Empty;
+        private DateTime _lastLoggedUrlUtc = DateTime.MinValue;
+        private bool _suppressNextHomeVisitLog = true;
 
         public BrowserControl()
         {
@@ -33,6 +41,7 @@ namespace KioskBiz.Controls
             if (_isInitialized && WebViewHost.CoreWebView2 != null &&
                 (navigateHome || !string.Equals(previousHome, _settings.HomePageUrl, StringComparison.OrdinalIgnoreCase)))
             {
+                _suppressNextHomeVisitLog = true;
                 NavigateToUrl(_settings.HomePageUrl);
             }
         }
@@ -90,6 +99,7 @@ namespace KioskBiz.Controls
 
                 if (!string.IsNullOrWhiteSpace(_settings.HomePageUrl))
                 {
+                    _suppressNextHomeVisitLog = true;
                     NavigateToUrl(_settings.HomePageUrl);
                 }
             }
@@ -461,6 +471,7 @@ namespace KioskBiz.Controls
                 string blockedHtml = _filterEngine.GetBlockedPageHtml(e.Uri, filterResult.Reason, filterResult.BlockedRule);
                 WebViewHost.CoreWebView2.NavigateToString(blockedHtml);
                 TxtStatus.Text = $"Blocked: {filterResult.Reason}";
+                SiteBlocked?.Invoke(this, (e.Uri, $"{filterResult.Reason} ({filterResult.BlockedRule})"));
                 return;
             }
 
@@ -475,6 +486,30 @@ namespace KioskBiz.Controls
                 TxtUrl.Text = currentUrl;
                 TxtStatus.Text = "Ready";
                 CurrentUrlChanged?.Invoke(this, currentUrl);
+
+                if (!string.IsNullOrWhiteSpace(currentUrl) &&
+                    (currentUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                     currentUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase)))
+                {
+                    if (_suppressNextHomeVisitLog &&
+                        Uri.TryCreate(currentUrl, UriKind.Absolute, out var curUri) &&
+                        Uri.TryCreate(_settings.HomePageUrl, UriKind.Absolute, out var homeUri) &&
+                        curUri.Host.Equals(homeUri.Host, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _suppressNextHomeVisitLog = false;
+                        return;
+                    }
+                    _suppressNextHomeVisitLog = false;
+
+                    var now = DateTime.UtcNow;
+                    if (!currentUrl.Equals(_lastLoggedUrl, StringComparison.OrdinalIgnoreCase) ||
+                        (now - _lastLoggedUrlUtc).TotalSeconds > 15)
+                    {
+                        _lastLoggedUrl = currentUrl;
+                        _lastLoggedUrlUtc = now;
+                        SiteVisited?.Invoke(this, currentUrl);
+                    }
+                }
             }
         }
 
@@ -564,6 +599,8 @@ namespace KioskBiz.Controls
             {
                 e.Cancel = true;
                 e.Handled = true;
+                string dlUri = e.DownloadOperation?.Uri ?? e.ResultFilePath ?? "Unknown file";
+                DownloadBlocked?.Invoke(this, dlUri);
                 Dispatcher.Invoke(() =>
                 {
                     TxtStatus.Text = "Downloads are disabled on this kiosk for security.";
@@ -582,6 +619,7 @@ namespace KioskBiz.Controls
             {
                 try
                 {
+                    PrintRequested?.Invoke(this, WebViewHost.CoreWebView2.Source ?? string.Empty);
                     await WebViewHost.CoreWebView2.ExecuteScriptAsync("window.print()");
                 }
                 catch (Exception ex)
@@ -616,6 +654,7 @@ namespace KioskBiz.Controls
                         CoreWebView2BrowsingDataKinds.DiskCache |
                         CoreWebView2BrowsingDataKinds.LocalStorage);
 
+                    _suppressNextHomeVisitLog = true;
                     NavigateToUrl(_settings.HomePageUrl);
                 }
                 catch (Exception ex)

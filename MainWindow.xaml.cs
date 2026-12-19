@@ -42,6 +42,7 @@ namespace KioskBiz
         private int _secretClickCount = 0;
         private DispatcherTimer? _idleTimer;
         private ScreenSaverWindow? _screenSaverWindow;
+        private DateTime? _guestSessionStartedUtc = null;
 
         public MainWindow()
         {
@@ -53,10 +54,36 @@ namespace KioskBiz
             _keyboardHook.AdminHotkeyPressed += KeyboardHook_AdminHotkeyPressed;
 
             // Wire Control Events
-            MainBrowserControl.ResetSessionRequested += (s, e) => ResetGuestSession();
+            MainBrowserControl.ResetSessionRequested += (s, e) => ResetGuestSession("manual");
             MainBrowserControl.CurrentUrlChanged += (s, url) => _centralService?.UpdateCurrentUrl(url);
+            MainBrowserControl.SiteVisited += (s, url) =>
+            {
+                EnsureGuestSessionStarted();
+                _centralService?.RecordUsageEvent("site_visit", url, url);
+            };
+            MainBrowserControl.SiteBlocked += (s, info) =>
+            {
+                EnsureGuestSessionStarted();
+                _centralService?.RecordUsageEvent("site_blocked", $"{info.Url} — {info.Reason}", info.Url);
+            };
+            MainBrowserControl.DownloadBlocked += (s, dlUri) =>
+            {
+                EnsureGuestSessionStarted();
+                _centralService?.RecordUsageEvent("download_blocked", dlUri, dlUri);
+            };
+            MainBrowserControl.PrintRequested += (s, pageUrl) =>
+            {
+                EnsureGuestSessionStarted();
+                _centralService?.RecordUsageEvent("print", string.IsNullOrWhiteSpace(pageUrl) ? "Printed page" : pageUrl, pageUrl);
+            };
             MainAppLauncherControl.AppLaunched += (s, app) =>
             {
+                if (app != null)
+                {
+                    EnsureGuestSessionStarted();
+                    _centralService?.RecordUsageEvent("app_launch", app.Name, app.Category);
+                }
+
                 if (app != null && (app.ExecutablePath.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
                                     app.ExecutablePath.StartsWith("https://", StringComparison.OrdinalIgnoreCase)))
                 {
@@ -109,12 +136,21 @@ namespace KioskBiz
             }
         }
 
+        private void EnsureGuestSessionStarted()
+        {
+            if (!_guestSessionStartedUtc.HasValue)
+            {
+                _guestSessionStartedUtc = DateTime.UtcNow;
+                _centralService?.RecordUsageEvent("session_start", "Guest started using kiosk");
+            }
+        }
+
         private void ShowScreenSaver()
         {
             if (_screenSaverWindow != null) return;
 
             // 1. Reset guest session (closes open apps & clears browser session)
-            ResetGuestSession();
+            ResetGuestSession("idle_timeout");
 
             // 2. Open branded full-screen screensaver
             _screenSaverWindow = new ScreenSaverWindow(_settings)
@@ -126,6 +162,7 @@ namespace KioskBiz
             _screenSaverWindow.DismissRequested += (s, e) =>
             {
                 _screenSaverWindow = null;
+                EnsureGuestSessionStarted();
                 _centralService?.UpdateKioskState(TabApps.IsChecked == true ? "Applications" : "Web Browser", false);
                 Activate();
                 Focus();
@@ -254,10 +291,25 @@ namespace KioskBiz
             }
         }
 
-        private async void ResetGuestSession()
+        private async void ResetGuestSession(string reason = "manual")
         {
             try
             {
+                // 0. Log session end & flush queued usage logs to Portal
+                if (_guestSessionStartedUtc.HasValue)
+                {
+                    int durationSec = Math.Max(1, (int)(DateTime.UtcNow - _guestSessionStartedUtc.Value).TotalSeconds);
+                    _guestSessionStartedUtc = null;
+                    string reasonLabel = reason == "idle_timeout" ? "Session ended (idle timeout)"
+                                       : reason == "remote" ? "Session reset by admin"
+                                       : "Session ended by guest (Clear Session)";
+                    _centralService?.RecordUsageEvent("session_end", reasonLabel, string.Empty, durationSec, flushSoon: true);
+                }
+                else
+                {
+                    _ = _centralService?.FlushUsageLogsAsync();
+                }
+
                 // 1. Close any launched external processes (documents, apps, games, LibreOffice, Acrobat)
                 _processSupervisor.CloseAllTrackedProcesses();
                 DriveSecurityHelper.KillKioskOneDriveProcesses();
@@ -378,7 +430,7 @@ namespace KioskBiz
             {
                 if (action.Equals("reset_session", StringComparison.OrdinalIgnoreCase))
                 {
-                    ResetGuestSession();
+                    ResetGuestSession("remote");
                 }
                 else if (action.Equals("show_screensaver", StringComparison.OrdinalIgnoreCase))
                 {
