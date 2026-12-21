@@ -84,11 +84,37 @@ function showLoginView() {
     document.getElementById('loginView').classList.remove('hidden');
 }
 
+function setPortalRefreshDropdown(sec, persistLocal = true) {
+    const sel = document.getElementById('selPortalRefresh');
+    if (!sel) return;
+    const cleanSec = Math.max(0, Math.min(86400, parseInt(sec, 10) || 0));
+    const strVal = String(cleanSec);
+    if (!Array.from(sel.options).some(o => o.value === strVal)) {
+        const opt = document.createElement('option');
+        opt.value = strVal;
+        opt.textContent = cleanSec === 0
+            ? 'Page Refresh: Manual'
+            : (cleanSec >= 60 && cleanSec % 60 === 0 ? `Page Refresh: ${cleanSec / 60} min` : `Page Refresh: ${cleanSec}s`);
+        sel.appendChild(opt);
+    }
+    sel.value = strVal;
+    if (persistLocal) {
+        try { localStorage.setItem('kioskbiz_portal_refresh_sec', strVal); } catch { }
+    }
+    startPolling();
+}
+
 function showAppShell(username) {
     document.getElementById('lblAdminUser').textContent = username || 'admin';
     document.getElementById('loginView').classList.add('hidden');
     document.getElementById('appShell').classList.remove('hidden');
-    startPolling();
+    try {
+        const saved = localStorage.getItem('kioskbiz_portal_refresh_sec');
+        if (saved !== null) setPortalRefreshDropdown(saved, false);
+        else startPolling();
+    } catch {
+        startPolling();
+    }
     fetchKiosks();
     fetchSettings();
 }
@@ -169,10 +195,17 @@ function startPolling() {
     }
 }
 
-document.getElementById('selPortalRefresh').addEventListener('change', () => {
-    startPolling();
-    const sec = parseInt(document.getElementById('selPortalRefresh').value, 10);
-    showToast(sec === 0 ? 'Dashboard set to Manual Refresh (0 background requests).' : `Dashboard auto-refresh set to every ${sec >= 60 ? (sec / 60) + ' min' : sec + 's'}.`);
+document.getElementById('selPortalRefresh').addEventListener('change', async () => {
+    const sec = parseInt(document.getElementById('selPortalRefresh').value, 10) || 0;
+    setPortalRefreshDropdown(sec, true);
+    try {
+        await apiFetch('/api/admin/settings', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ dashboardRefreshSeconds: sec })
+        });
+    } catch { }
+    showToast(sec === 0 ? 'Page Refresh set to Manual (saved).' : `Page Refresh set to every ${sec >= 60 ? (sec / 60) + ' min' : sec + 's'} (saved).`);
 });
 
 function stopPolling() {
@@ -215,12 +248,14 @@ async function pushGlobalInterval() {
             body: JSON.stringify({ kioskId: 'ALL', configUpdate: { syncIntervalMinutes: mins } })
         });
         const data = await res.json();
+        const refreshSec = mins * 60;
         await apiFetch('/api/admin/settings', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ defaultSyncIntervalMinutes: mins })
+            body: JSON.stringify({ defaultSyncIntervalMinutes: mins, dashboardRefreshSeconds: refreshSec })
         });
-        showToast(data.message || `All kiosks updated to every ${mins} min.`);
+        setPortalRefreshDropdown(refreshSec, true);
+        showToast(data.message || `All kiosks & page refresh updated to every ${mins} min.`);
     } catch (err) {
         showToast('Failed to update interval: ' + err.message);
     }
@@ -1345,6 +1380,9 @@ async function fetchSettings() {
         document.getElementById('setApiKey').value = data.kioskApiKey || '';
         if (data.defaultSyncIntervalMinutes) {
             document.getElementById('txtGlobalIntervalMins').value = data.defaultSyncIntervalMinutes;
+        }
+        if (typeof data.dashboardRefreshSeconds === 'number') {
+            setPortalRefreshDropdown(data.dashboardRefreshSeconds, true);
         }
     } catch { }
 }

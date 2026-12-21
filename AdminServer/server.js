@@ -1456,10 +1456,15 @@ const server = http.createServer(async (req, res) => {
 
         // GET /api/admin/settings
         if (req.method === 'GET' && pathname === '/api/admin/settings') {
+            const defaultMins = portalConfig.defaultSyncIntervalMinutes || 30;
+            const refreshSec = typeof portalConfig.dashboardRefreshSeconds === 'number'
+                ? portalConfig.dashboardRefreshSeconds
+                : defaultMins * 60;
             return sendJson(res, 200, {
                 adminUsername: portalConfig.adminUsername,
                 kioskApiKey: portalConfig.kioskApiKey,
-                defaultSyncIntervalMinutes: portalConfig.defaultSyncIntervalMinutes || 30,
+                defaultSyncIntervalMinutes: defaultMins,
+                dashboardRefreshSeconds: refreshSec,
                 port: PORT
             });
         }
@@ -1467,7 +1472,7 @@ const server = http.createServer(async (req, res) => {
         // POST /api/admin/settings
         if (req.method === 'POST' && pathname === '/api/admin/settings') {
             try {
-                const { adminUsername, newAdminPassword, kioskApiKey, defaultSyncIntervalMinutes } = await readJsonBody(req);
+                const { adminUsername, newAdminPassword, kioskApiKey, defaultSyncIntervalMinutes, dashboardRefreshSeconds } = await readJsonBody(req);
                 if (adminUsername && String(adminUsername).trim()) {
                     portalConfig.adminUsername = String(adminUsername).trim();
                 }
@@ -1480,6 +1485,10 @@ const server = http.createServer(async (req, res) => {
                 if (defaultSyncIntervalMinutes) {
                     const m = Math.max(1, Math.min(1440, parseInt(defaultSyncIntervalMinutes, 10) || 30));
                     portalConfig.defaultSyncIntervalMinutes = m;
+                }
+                if (dashboardRefreshSeconds !== undefined && dashboardRefreshSeconds !== null) {
+                    const s = Math.max(0, Math.min(86400, parseInt(dashboardRefreshSeconds, 10) || 0));
+                    portalConfig.dashboardRefreshSeconds = s;
                 }
                 savePortalConfig(portalConfig);
                 logEvent('system', 'Portal', 'Portal security & interval settings updated.');

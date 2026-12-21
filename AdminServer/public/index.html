@@ -98,11 +98,12 @@
                                 <option value="online">Online Only</option>
                                 <option value="offline">Offline Only</option>
                             </select>
-                            <select id="selPortalRefresh" class="filter-select" title="Dashboard auto-refresh interval">
-                                <option value="0">Auto-Refresh: Manual</option>
-                                <option value="60" selected>Auto-Refresh: 1 min</option>
-                                <option value="300">Auto-Refresh: 5 min</option>
-                                <option value="1800">Auto-Refresh: 30 min</option>
+                            <select id="selPortalRefresh" class="filter-select" title="How often THIS browser page reloads data from the portal server">
+                                <option value="0">Page Refresh: Manual</option>
+                                <option value="60">Page Refresh: 1 min</option>
+                                <option value="300">Page Refresh: 5 min</option>
+                                <option value="1800">Page Refresh: 30 min</option>
+                                <option value="3600">Page Refresh: 60 min</option>
                             </select>
                             <button class="btn btn-primary btn-sm" onclick="fetchKiosks(true)">↻ Refresh</button>
                             <button class="btn btn-amber btn-sm" onclick="sendGlobalCommand('reset_session')">Reset All</button>
