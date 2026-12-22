@@ -116,6 +116,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--primary); }
 .btn-green { background: #059669; }
 .btn-amber { background: #d97706; }
 .btn-red { background: #dc2626; }
+.btn-magenta { background: #c026d3; }
 .btn-outline { background: transparent; border-color: var(--border); color: var(--text); }
 .btn-outline:hover { background: var(--surface-2); }
 .btn-sm { padding: 6px 10px; font-size: 12px; }

@@ -351,8 +351,8 @@ function renderDashboard() {
                     <button class="btn btn-primary btn-sm" onclick="openConfigModal('${escapeHtml(k.kioskId)}')" title="Remote Config">Config</button>
                     <button class="btn ${k.maintenanceModeEnabled ? 'btn-green' : 'btn-amber'} btn-sm" onclick="toggleKioskMaintenance('${escapeHtml(k.kioskId)}')" title="${k.maintenanceModeEnabled ? 'Turn Maintenance Mode OFF' : 'Turn Maintenance Mode ON'}">${k.maintenanceModeEnabled ? 'Exit Maint.' : 'Maint.'}</button>
                     <button class="btn btn-amber btn-sm" onclick="sendCommand('${escapeHtml(k.kioskId)}', 'reset_session')" title="Clear Guest Session">Reset</button>
-                    <button class="btn btn-outline btn-sm" onclick="sendCommand('${escapeHtml(k.kioskId)}', 'restart_app')" title="Restart KioskBiz App">Restart</button>
-                    <button class="btn btn-red btn-sm" onclick="sendCommand('${escapeHtml(k.kioskId)}', 'restart_pc')" title="Reboot PC">Reboot</button>
+                    <button class="btn btn-magenta btn-sm" onclick="sendCommand('${escapeHtml(k.kioskId)}', 'restart_app')" title="Close and relaunch KioskBiz app only">Reboot APP</button>
+                    <button class="btn btn-red btn-sm" onclick="sendCommand('${escapeHtml(k.kioskId)}', 'restart_pc')" title="Restart the Windows computer">Restart CPU</button>
                     ${!k.isOnline ? `<button class="btn btn-outline btn-sm" onclick="deleteKiosk('${escapeHtml(k.kioskId)}')" title="Remove Offline Kiosk">✕</button>` : ''}
                 </div>
             </td>
@@ -901,8 +901,8 @@ async function sendCommand(kioskId, action, value = null, skipConfirm = false) {
     const labels = {
         reset_session: 'Reset Guest Session',
         show_screensaver: 'Activate Screensaver',
-        restart_app: 'Restart KioskBiz App',
-        restart_pc: 'Reboot Computer',
+        restart_app: 'Reboot APP (KioskBiz)',
+        restart_pc: 'Restart CPU (Windows Computer)',
         navigate: `Navigate to ${value}`
     };
     const label = labels[action] || action;

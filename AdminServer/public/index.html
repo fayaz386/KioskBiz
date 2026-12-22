@@ -111,7 +111,7 @@
                             <button class="btn btn-primary btn-sm" onclick="fetchKiosks(true)">↻ Refresh</button>
                             <button class="btn btn-amber btn-sm" onclick="sendGlobalCommand('reset_session')">Reset All</button>
                             <button class="btn btn-outline btn-sm" onclick="sendGlobalCommand('show_screensaver')">Screensaver All</button>
-                            <button class="btn btn-red btn-sm" onclick="sendGlobalCommand('restart_app')">Restart All</button>
+                            <button class="btn btn-magenta btn-sm" onclick="sendGlobalCommand('restart_app')">Reboot All APPs</button>
                         </div>
                     </div>
                     <div style="padding:10px 20px; background:#0f172a; border-bottom:1px solid #293548; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px; font-size:12px;">
@@ -518,9 +518,9 @@
                             <button class="btn btn-amber btn-sm" id="btnLiveMaintToggle" onclick="toggleLiveMaintenance()">Maintenance</button>
                             <button class="btn btn-primary btn-sm" onclick="openConfigForLiveKiosk()">Edit Config</button>
                             <button class="btn btn-outline btn-sm" onclick="pushLiveAppUpdate()">Push Update</button>
-                            <button class="btn btn-red btn-sm" onclick="sendLiveCommand('restart_app')">Restart App</button>
+                            <button class="btn btn-magenta btn-sm" onclick="sendLiveCommand('restart_app')">Reboot APP</button>
                         </div>
-                        <button class="btn btn-red btn-sm btn-full" style="margin-top:8px;" onclick="sendLiveCommand('restart_pc')">Reboot Computer</button>
+                        <button class="btn btn-red btn-sm btn-full" style="margin-top:8px;" onclick="sendLiveCommand('restart_pc')">Restart CPU</button>
                     </div>
                 </aside>
             </div>
