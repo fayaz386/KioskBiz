@@ -1502,6 +1502,12 @@ const server = http.createServer(async (req, res) => {
     }
 
     // ---------- Static Frontend Files ----------
+    if (pathname === '/favicon.ico') {
+        const pngFavicon = path.join(PUBLIC_DIR, 'favicon.png');
+        if (fs.existsSync(pngFavicon)) {
+            return serveStaticFile(res, pngFavicon);
+        }
+    }
     let staticPath = pathname === '/' ? '/index.html' : pathname;
     staticPath = path.normalize(staticPath).replace(/^(\.\.[/\\])+/, '');
     const fullPath = path.join(PUBLIC_DIR, staticPath);
