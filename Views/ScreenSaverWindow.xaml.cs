@@ -183,7 +183,7 @@ namespace KioskBiz.Views
 
         private void UpdateClock()
         {
-            TxtTimeDate.Text = DateTime.Now.ToString("h:mm:ss tt   |   dddd, MMMM d, yyyy");
+            TxtTimeDate.Text = DateTime.Now.ToString("h:mm:ss tt");
         }
 
         private void Dismiss()

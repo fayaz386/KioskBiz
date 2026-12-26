@@ -6,13 +6,10 @@
         KeyDown="Window_KeyDown" MouseDown="Window_MouseDown" 
         TouchDown="Window_TouchDown" MouseMove="Window_MouseMove">
     <Canvas x:Name="ScreensaverCanvas" Background="#000000" ClipToBounds="True">
-        <!-- Floating Hotel Branding Card (moves smoothly across pure black to prevent monitor burn-in) -->
+        <!-- Floating Hotel Branding (pure black seamless floating layout, zero grey box) -->
         <Border x:Name="BrdbCard"
-                Background="#111827" CornerRadius="16" Padding="42,34" MaxWidth="620"
-                BorderBrush="#1F2937" BorderThickness="1">
-            <Border.Effect>
-                <DropShadowEffect BlurRadius="24" ShadowDepth="6" Direction="270" Color="#60000000"/>
-            </Border.Effect>
+                Background="#000000" CornerRadius="0" Padding="32,24" MaxWidth="620"
+                BorderThickness="0">
             
             <StackPanel Orientation="Vertical" HorizontalAlignment="Center">
                 <!-- Hotel Logo / Icon -->
@@ -21,26 +18,24 @@
                     <Image x:Name="ImgHotelLogo" Height="80" MaxWidth="360" Stretch="Uniform" HorizontalAlignment="Center"/>
                 </Grid>
 
-                <!-- Hotel Name Header -->
+                <!-- Hotel Name Header (50% grey) -->
                 <TextBlock x:Name="TxtHotelName" Text="Holiday Inn &amp; Suites Mississauga West - Meadowvale" 
-                           FontSize="21" FontWeight="Bold" Foreground="White" 
+                           FontSize="21" FontWeight="Bold" Foreground="#808080" 
                            HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" Margin="0,0,0,14"/>
 
                 <Border Height="2" Width="96" Background="#E74C3C" HorizontalAlignment="Center" Margin="0,0,0,18"/>
 
                 <!-- Welcome Text -->
                 <TextBlock Text="Guest Business Centre" FontSize="26" FontWeight="ExtraBold" Foreground="#38BDF8" 
-                           HorizontalAlignment="Center" TextAlignment="Center" Margin="0,0,0,20"/>
+                           HorizontalAlignment="Center" TextAlignment="Center" Margin="0,0,0,16"/>
 
-                <!-- Clock & Date Display -->
-                <Border Background="#090D16" CornerRadius="20" Padding="24,10" HorizontalAlignment="Center" Margin="0,0,0,16">
-                    <TextBlock x:Name="TxtTimeDate" Text="12:00 PM  |  Wednesday, August 19" 
-                               FontSize="15" FontWeight="SemiBold" Foreground="#F8FAFC" HorizontalAlignment="Center"/>
-                </Border>
+                <!-- Clock Display (time only, no date) -->
+                <TextBlock x:Name="TxtTimeDate" Text="12:00:00 PM" 
+                           FontSize="16" FontWeight="SemiBold" Foreground="#94A3B8" HorizontalAlignment="Center" Margin="0,0,0,14"/>
 
-                <!-- Subtle Hint & Copyright inside floating card (0 static pixels anywhere on screen) -->
+                <!-- Subtle Hint & Copyright inside floating block (0 static pixels anywhere on screen) -->
                 <TextBlock Text="Move mouse or press any key to begin" 
-                           FontSize="12" Foreground="#94A3B8" HorizontalAlignment="Center" Margin="0,0,0,6"/>
+                           FontSize="12" Foreground="#64748B" HorizontalAlignment="Center" Margin="0,0,0,6"/>
                 <TextBlock Text="KioskBiz © 2026 West Star Hospitality Group Ltd." 
                            FontSize="10" Foreground="#475569" HorizontalAlignment="Center"/>
             </StackPanel>

@@ -59,7 +59,7 @@ namespace KioskBiz.Services
         public bool enableScreenSaver { get; set; } = true;
         public int uptimeMinutes { get; set; }
         public int memoryUsageMb { get; set; }
-        public string version { get; set; } = "2.6.0";
+        public string version { get; set; } = "2.6.1";
         public string? screenshotBase64 { get; set; }
         public List<UsageLogEntry>? usageLogs { get; set; }
     }
@@ -616,7 +616,7 @@ namespace KioskBiz.Services
                     enableScreenSaver = _settings.EnableScreenSaver,
                     uptimeMinutes = (int)(Environment.TickCount64 / 60000),
                     memoryUsageMb = memoryMb,
-                    version = "2.6.0",
+                    version = "2.6.1",
                     screenshotBase64 = screenshotBase64,
                     usageLogs = usageBatch.Count > 0 ? usageBatch : null
                 };
@@ -985,7 +985,7 @@ namespace KioskBiz.Services
                         : _settings.KioskDisplayName,
                     status = status ?? string.Empty,
                     message = message ?? string.Empty,
-                    version = "2.6.0"
+                    version = "2.6.1"
                 };
 
                 using var req = new HttpRequestMessage(HttpMethod.Post, $"{serverUrl}/api/kiosk/update-status")
