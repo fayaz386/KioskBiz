@@ -55,22 +55,16 @@ namespace KioskBiz.Controls
                     "KioskBiz", "WebView2Data");
 
                 var envOptions = new CoreWebView2EnvironmentOptions(
-                    "--disable-notifications --disable-infobars --no-first-run --no-default-browser-check");
+                    "--disable-notifications --disable-infobars --no-first-run --no-default-browser-check --disable-quic");
                 var environment = await CoreWebView2Environment.CreateAsync(null, userDataFolder, envOptions);
                 await WebViewHost.EnsureCoreWebView2Async(environment);
 
                 _isInitialized = true;
                 var core = WebViewHost.CoreWebView2;
 
-                // Use native Chromium version without Edge token AND override Chromium Client Hints (Sec-CH-UA)
-                // via DevTools Protocol so Google recognizes the browser as Google Chrome and stops showing "Choose Chrome"
-                string defaultUa = core.Settings.UserAgent;
-                string chromeUa = !string.IsNullOrWhiteSpace(defaultUa)
-                    ? Regex.Replace(defaultUa, @"\s+Edg/\S+", "")
-                    : "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-                core.Settings.UserAgent = chromeUa;
-
-                await ApplyChromeIdentityViaCdpAsync(core, chromeUa);
+                // Keep the genuine WebView2 User-Agent & Client Hints intact for all normal websites
+                // (prevents Akamai/Cloudflare WAFs such as ihg.com from flagging spoofed CDP UA overrides as bots).
+                // Edge-brand masking is applied ONLY on google.com / google.ca inside WebResourceRequested & JS.
 
                 // Disable all browser-level popups, password prompts, autofill popups, and script dialogs
                 core.Settings.IsPasswordAutosaveEnabled = false;
@@ -107,50 +101,6 @@ namespace KioskBiz.Controls
             {
                 TxtStatus.Text = $"WebView2 Initialization Error: {ex.Message}";
             }
-        }
-
-        private static async System.Threading.Tasks.Task ApplyChromeIdentityViaCdpAsync(CoreWebView2 core, string chromeUa)
-        {
-            try
-            {
-                string major = "131";
-                var m = Regex.Match(chromeUa, @"Chrome/(\d+)");
-                if (m.Success) major = m.Groups[1].Value;
-                string fullVer = $"{major}.0.0.0";
-
-                var payload = new
-                {
-                    userAgent = chromeUa,
-                    platform = "Win32",
-                    userAgentMetadata = new
-                    {
-                        brands = new[]
-                        {
-                            new { brand = "Google Chrome", version = major },
-                            new { brand = "Chromium", version = major },
-                            new { brand = "Not_A Brand", version = "24" }
-                        },
-                        fullVersionList = new[]
-                        {
-                            new { brand = "Google Chrome", version = fullVer },
-                            new { brand = "Chromium", version = fullVer },
-                            new { brand = "Not_A Brand", version = "24.0.0.0" }
-                        },
-                        fullVersion = fullVer,
-                        platform = "Windows",
-                        platformVersion = "15.0.0",
-                        architecture = "x86",
-                        model = "",
-                        mobile = false,
-                        bitness = "64",
-                        wow64 = false
-                    }
-                };
-
-                string json = JsonSerializer.Serialize(payload);
-                await core.CallDevToolsProtocolMethodAsync("Emulation.setUserAgentOverride", json);
-            }
-            catch { }
         }
 
         private async void CoreWebView2_NavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
@@ -236,6 +186,16 @@ namespace KioskBiz.Controls
                     return;
                 }
 
+                // Strip Edge token from User-Agent & Sec-CH-UA headers ONLY on Google domains
+                if (e.Request.Headers.Contains("User-Agent"))
+                {
+                    string ua = e.Request.Headers.GetHeader("User-Agent");
+                    if (!string.IsNullOrEmpty(ua) && ua.Contains("Edg/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        e.Request.Headers.SetHeader("User-Agent", Regex.Replace(ua, @"\s+Edg/\S+", ""));
+                    }
+                }
+
                 // Replace Microsoft Edge in Sec-CH-UA client hints so Google stops showing Chrome download nags
                 if (e.Request.Headers.Contains("Sec-CH-UA"))
                 {
@@ -286,7 +246,13 @@ namespace KioskBiz.Controls
         }
     } catch (e) {}
 
-    // 2. Mask Edge brand in navigator.userAgentData so Google sees Chrome
+    // 2. Scope Chrome-identity masking & promo hiding STRICTLY to Google domains
+    // (leaving ihg.com and all other websites with genuine untampered navigator.userAgentData)
+    const host = (window.location.hostname || '').toLowerCase();
+    const isGoogle = /(^|\.)google\.[a-z.]+$/.test(host);
+    if (!isGoogle) return;
+
+    // Mask Edge brand in navigator.userAgentData on Google only so Google stops showing 'Choose Chrome'
     try {
         if (navigator.userAgentData && Array.isArray(navigator.userAgentData.brands)) {
             const origUad = navigator.userAgentData;
@@ -321,9 +287,6 @@ namespace KioskBiz.Controls
     } catch (e) {}
 
     // 3. Hide Google 'Choose Chrome' / callout promo popups on Google domains
-    const host = (window.location.hostname || '').toLowerCase();
-    const isGoogle = /(^|\.)google\.[a-z.]+$/.test(host);
-    if (!isGoogle) return;
 
     const promoPhrases = [
         'choose chrome',
