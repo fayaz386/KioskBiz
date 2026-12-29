@@ -46,19 +46,74 @@ namespace KioskBiz.Controls
             }
         }
 
-        private async void InitializeWebViewAsync()
+        private static void CleanupOldFallbackWebViewFolders(string baseKioskDir)
         {
             try
             {
-                string userDataFolder = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    "KioskBiz", "WebView2Data");
+                if (!Directory.Exists(baseKioskDir)) return;
+                foreach (string dir in Directory.GetDirectories(baseKioskDir, "WebView2Data_*"))
+                {
+                    try { Directory.Delete(dir, recursive: true); } catch { }
+                }
+            }
+            catch { }
+        }
 
-                var envOptions = new CoreWebView2EnvironmentOptions(
-                    "--disable-notifications --disable-infobars --no-first-run --no-default-browser-check --disable-quic");
-                var environment = await CoreWebView2Environment.CreateAsync(null, userDataFolder, envOptions);
-                await WebViewHost.EnsureCoreWebView2Async(environment);
+        private async void InitializeWebViewAsync()
+        {
+            string baseKioskDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "KioskBiz");
 
+            CleanupOldFallbackWebViewFolders(baseKioskDir);
+
+            string primaryFolder = Path.Combine(baseKioskDir, "WebView2Data");
+            string fallbackFolder = Path.Combine(baseKioskDir, $"WebView2Data_{Environment.ProcessId}");
+            const string fullFlags = "--disable-notifications --disable-infobars --no-first-run --no-default-browser-check --disable-quic";
+
+            // Up to 3 attempts so boot-time races or locked/mismatched WebView2Data (0x8007139F) self-heal automatically
+            var attempts = new (string Folder, string? Flags, int DelayMs)[]
+            {
+                (primaryFolder, fullFlags, 0),
+                (fallbackFolder, fullFlags, 1200),
+                (fallbackFolder + "_safe", null, 1800)
+            };
+
+            Exception? lastEx = null;
+            bool ready = false;
+
+            foreach (var attempt in attempts)
+            {
+                try
+                {
+                    if (attempt.DelayMs > 0)
+                    {
+                        await System.Threading.Tasks.Task.Delay(attempt.DelayMs);
+                    }
+
+                    Directory.CreateDirectory(attempt.Folder);
+                    var envOptions = string.IsNullOrEmpty(attempt.Flags)
+                        ? null
+                        : new CoreWebView2EnvironmentOptions(attempt.Flags);
+                    var environment = await CoreWebView2Environment.CreateAsync(null, attempt.Folder, envOptions);
+                    await WebViewHost.EnsureCoreWebView2Async(environment);
+                    ready = true;
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    lastEx = ex;
+                }
+            }
+
+            if (!ready || WebViewHost.CoreWebView2 == null)
+            {
+                TxtStatus.Text = $"WebView2 Initialization Error: {lastEx?.Message ?? "Unable to initialize WebView2 runtime."}";
+                return;
+            }
+
+            try
+            {
                 _isInitialized = true;
                 var core = WebViewHost.CoreWebView2;
 
