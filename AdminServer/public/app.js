@@ -786,13 +786,34 @@ async function fetchUpdatePackageInfo() {
     } catch { }
 }
 
+function extractVersionFromFileName(fileName) {
+    const clean = String(fileName || '').replace(/\.zip$/i, '');
+    const m = clean.match(/(?:^|[^0-9])v?(\d+\.\d+(?:\.\d+){0,2})(?:[^0-9]|$)/i);
+    return m ? m[1] : '';
+}
+
+function autoDetectVersionFromZip(inputEl) {
+    const file = inputEl?.files?.[0];
+    if (!file) return;
+    const detected = extractVersionFromFileName(file.name);
+    const verInput = document.getElementById('txtUploadVersion');
+    if (verInput && detected) {
+        verInput.value = detected;
+    }
+}
+
 async function uploadUpdatePackage() {
     const fileInput = document.getElementById('fileUpdateZip');
     const file = fileInput?.files?.[0];
     if (!file) {
         return showToast('Please select a KioskBiz .zip file first.');
     }
-    const version = (document.getElementById('txtUploadVersion')?.value || '').trim() || '2.5.0';
+    const verInput = document.getElementById('txtUploadVersion');
+    const detectedVer = extractVersionFromFileName(file.name);
+    const version = (verInput?.value || '').trim() || detectedVer || 'custom';
+    if (verInput && !verInput.value.trim() && detectedVer) {
+        verInput.value = detectedVer;
+    }
     const notes = (document.getElementById('txtUploadNotes')?.value || '').trim();
     const btn = document.getElementById('btnUploadUpdateZip');
 

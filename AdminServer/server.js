@@ -1333,8 +1333,10 @@ const server = http.createServer(async (req, res) => {
                     return sendJson(res, 400, { success: false, error: 'Invalid file format. Please upload a valid .zip archive of the publish folder.' });
                 }
 
-                const version = decodeURIComponent(String(req.headers['x-update-version'] || '')).trim() || '2.5.0';
-                const fileName = decodeURIComponent(String(req.headers['x-file-name'] || '')).trim() || `KioskBiz_v${version}.zip`;
+                const rawFileName = decodeURIComponent(String(req.headers['x-file-name'] || '')).trim();
+                const detectedMatch = rawFileName.replace(/\.zip$/i, '').match(/(?:^|[^0-9])v?(\d+\.\d+(?:\.\d+){0,2})(?:[^0-9]|$)/i);
+                const version = decodeURIComponent(String(req.headers['x-update-version'] || '')).trim() || (detectedMatch ? detectedMatch[1] : 'custom');
+                const fileName = rawFileName || `KioskBiz_v${version}.zip`;
                 const notes = decodeURIComponent(String(req.headers['x-update-notes'] || '')).trim();
                 const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
 

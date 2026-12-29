@@ -318,12 +318,12 @@
                             </div>
                             <div class="cfg-grid-2">
                                 <div class="form-group">
-                                    <label for="txtUploadVersion">Version Label</label>
-                                    <input type="text" id="txtUploadVersion" value="2.5.0" placeholder="e.g. 2.5.0">
+                                    <label for="fileUpdateZip">Update Zip File (<code>.zip</code>)</label>
+                                    <input type="file" id="fileUpdateZip" accept=".zip" onchange="autoDetectVersionFromZip(this)" style="padding:7px; background:#0f172a; border:1px solid #293548; border-radius:8px; color:#e2e8f0; width:100%;">
                                 </div>
                                 <div class="form-group">
-                                    <label for="fileUpdateZip">Update Zip File (<code>.zip</code>)</label>
-                                    <input type="file" id="fileUpdateZip" accept=".zip" style="padding:7px; background:#0f172a; border:1px solid #293548; border-radius:8px; color:#e2e8f0; width:100%;">
+                                    <label for="txtUploadVersion">Version Label (auto-filled from file)</label>
+                                    <input type="text" id="txtUploadVersion" value="" placeholder="Auto-detected from zip filename">
                                 </div>
                             </div>
                             <div class="form-group">
