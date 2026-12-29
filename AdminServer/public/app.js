@@ -893,6 +893,18 @@ function renderUpdatesTable() {
         const maintBadge = k.maintenanceModeEnabled
             ? '<span class="badge badge-locked">ON</span>'
             : '<span class="badge badge-unlocked">OFF</span>';
+        const intervalMins = k.syncIntervalMinutes || 30;
+        let connHint = '';
+        if (k.instantLiveReady) {
+            connHint = '<div class="kiosk-meta" style="color:#34d399;">⚡ Live SSE Ready (Immediate)</div>';
+        } else if (k.lastSeen) {
+            const elapsedMins = Math.floor((Date.now() - Date.parse(k.lastSeen)) / 60000);
+            const remainMins = Math.max(0, intervalMins - elapsedMins);
+            connHint = remainMins > 0
+                ? `<div class="kiosk-meta" style="color:#fbbf24;">Next check-in in ~${remainMins}m (every ${intervalMins}m)</div>`
+                : `<div class="kiosk-meta" style="color:#fbbf24;">Check-in due any moment</div>`;
+        }
+
         const updStatus = k.lastUpdateMessage
             ? `<div style="font-size:12px;">${escapeHtml(k.lastUpdateMessage)}</div><div class="kiosk-meta">${formatTimeAgo(k.lastUpdateAt)}</div>`
             : '<span style="color:#64748b;">—</span>';
@@ -901,6 +913,7 @@ function renderUpdatesTable() {
             <td>
                 <div class="kiosk-name">${escapeHtml(k.displayName)}</div>
                 <div class="kiosk-meta">${escapeHtml(k.machineName)} · ${escapeHtml(k.loggedInUser || '')}</div>
+                ${connHint}
             </td>
             <td>${statusBadge}</td>
             <td><code>v${escapeHtml(k.version || '?')}</code></td>

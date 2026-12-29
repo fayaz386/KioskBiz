@@ -44,6 +44,7 @@ namespace KioskBiz
         private ScreenSaverWindow? _screenSaverWindow;
         private MaintenanceWindow? _maintenanceWindow;
         private bool _isSelfUpdating = false;
+        private (string Version, string Sha256)? _pendingDeferredUpdate = null;
         private DateTime? _guestSessionStartedUtc = null;
 
         public MainWindow()
@@ -124,6 +125,15 @@ namespace KioskBiz
 
         private void IdleTimer_Tick(object? sender, EventArgs e)
         {
+            // If a Portal app update was deferred because a guest was active, trigger it automatically once idle >= 60s
+            if (_pendingDeferredUpdate.HasValue && !_isSelfUpdating && !IsGuestActivelyUsingKiosk())
+            {
+                var pending = _pendingDeferredUpdate.Value;
+                _pendingDeferredUpdate = null;
+                _ = ExecuteSelfUpdateAsync(pending);
+                return;
+            }
+
             if (!_settings.EnableScreenSaver) return;
             if (_screenSaverWindow != null || _maintenanceWindow != null || _isSelfUpdating) return;
 
@@ -385,6 +395,14 @@ namespace KioskBiz
                 TabBrowser.IsChecked = true;
                 MainBrowserControl.Visibility = Visibility.Visible;
                 MainAppLauncherControl.Visibility = Visibility.Collapsed;
+
+                // 5. If a Portal app update was waiting for this guest to finish, install it now immediately
+                if (_pendingDeferredUpdate.HasValue && !_isSelfUpdating)
+                {
+                    var pending = _pendingDeferredUpdate.Value;
+                    _pendingDeferredUpdate = null;
+                    _ = ExecuteSelfUpdateAsync(pending);
+                }
             }
             catch (Exception ex)
             {
@@ -549,90 +567,120 @@ namespace KioskBiz
             });
         }
 
+        private bool IsGuestActivelyUsingKiosk()
+        {
+            // Never defer if screensaver or maintenance overlay is showing, or if Admin is logged on
+            if (_screenSaverWindow != null || _maintenanceWindow != null) return false;
+            if (DriveSecurityHelper.IsAdminUserLoggedOn()) return false;
+
+            // Active guest = guest started a session and interacted within the last 60 seconds
+            return _guestSessionStartedUtc.HasValue && GetSystemIdleTime().TotalSeconds < 60;
+        }
+
         private void CentralService_RemoteSelfUpdateRequested(object? sender, (string Version, string Sha256) info)
         {
             Dispatcher.Invoke(async () =>
             {
                 if (_isSelfUpdating) return;
-                _isSelfUpdating = true;
 
-                try
+                if (IsGuestActivelyUsingKiosk())
                 {
-                    string versionLabel = string.IsNullOrWhiteSpace(info.Version) ? "latest" : $"v{info.Version}";
-                    ShowMaintenanceOverlay(
-                        _settings.MaintenanceMessage,
-                        $"Installing KioskBiz update ({versionLabel})... Please wait a moment.");
-
+                    _pendingDeferredUpdate = info;
+                    string verLabel = string.IsNullOrWhiteSpace(info.Version) ? "latest" : $"v{info.Version}";
                     if (_centralService != null)
                     {
-                        await _centralService.ReportUpdateStatusAsync("downloading", $"Downloading update ({versionLabel})...");
+                        await _centralService.ReportUpdateStatusAsync(
+                            "waiting_guest",
+                            $"Guest is currently using kiosk — update ({verLabel}) will install automatically as soon as guest finishes.");
                     }
+                    return;
+                }
 
-                    var result = await SelfUpdateService.DownloadAndStageUpdateAsync(
-                        _settings,
-                        info.Sha256,
-                        progress => Dispatcher.Invoke(() =>
-                        {
-                            ShowMaintenanceOverlay(_settings.MaintenanceMessage, progress);
-                        }));
+                await ExecuteSelfUpdateAsync(info);
+            });
+        }
 
-                    if (!result.Success || string.IsNullOrWhiteSpace(result.UpdaterScriptPath))
+        private async System.Threading.Tasks.Task ExecuteSelfUpdateAsync((string Version, string Sha256) info)
+        {
+            if (_isSelfUpdating) return;
+            _isSelfUpdating = true;
+
+            try
+            {
+                string versionLabel = string.IsNullOrWhiteSpace(info.Version) ? "latest" : $"v{info.Version}";
+                ShowMaintenanceOverlay(
+                    _settings.MaintenanceMessage,
+                    $"Installing KioskBiz update ({versionLabel})... Please wait a moment.");
+
+                if (_centralService != null)
+                {
+                    await _centralService.ReportUpdateStatusAsync("downloading", $"Downloading update ({versionLabel})...");
+                }
+
+                var result = await SelfUpdateService.DownloadAndStageUpdateAsync(
+                    _settings,
+                    info.Sha256,
+                    progress => Dispatcher.Invoke(() =>
                     {
-                        if (_centralService != null)
-                        {
-                            await _centralService.ReportUpdateStatusAsync("failed", result.Message);
-                        }
-                        _isSelfUpdating = false;
-                        if (!_settings.MaintenanceModeEnabled)
-                        {
-                            HideMaintenanceOverlay();
-                        }
-                        else
-                        {
-                            ShowMaintenanceOverlay(_settings.MaintenanceMessage, null);
-                        }
-                        return;
-                    }
+                        ShowMaintenanceOverlay(_settings.MaintenanceMessage, progress);
+                    }));
 
+                if (!result.Success || string.IsNullOrWhiteSpace(result.UpdaterScriptPath))
+                {
                     if (_centralService != null)
                     {
-                        await _centralService.ReportUpdateStatusAsync("installing", $"Update ({versionLabel}) verified. Restarting KioskBiz to apply...");
-                        await _centralService.FlushUsageLogsAsync();
+                        await _centralService.ReportUpdateStatusAsync("failed", result.Message);
                     }
-
-                    // Close guest apps & hand off to hidden updater script, then exit cleanly
-                    _processSupervisor.CloseAllTrackedProcesses();
-                    _keyboardHook.EnableLockdown(false);
-
-                    if (SelfUpdateService.LaunchUpdaterScript(result.UpdaterScriptPath))
+                    _isSelfUpdating = false;
+                    if (!_settings.MaintenanceModeEnabled)
                     {
-                        _maintenanceWindow?.AllowAndClose();
-                        _maintenanceWindow = null;
-                        Application.Current.Shutdown();
-                        return;
+                        HideMaintenanceOverlay();
                     }
                     else
                     {
-                        if (_centralService != null)
-                        {
-                            await _centralService.ReportUpdateStatusAsync("failed", "Failed to start updater PowerShell script.");
-                        }
+                        ShowMaintenanceOverlay(_settings.MaintenanceMessage, null);
                     }
+                    return;
                 }
-                catch (Exception ex)
+
+                if (_centralService != null)
+                {
+                    await _centralService.ReportUpdateStatusAsync("installing", $"Update ({versionLabel}) verified. Restarting KioskBiz to apply...");
+                    await _centralService.FlushUsageLogsAsync();
+                }
+
+                // Close guest apps & hand off to hidden updater script, then exit cleanly
+                _processSupervisor.CloseAllTrackedProcesses();
+                _keyboardHook.EnableLockdown(false);
+
+                if (SelfUpdateService.LaunchUpdaterScript(result.UpdaterScriptPath))
+                {
+                    _maintenanceWindow?.AllowAndClose();
+                    _maintenanceWindow = null;
+                    Application.Current.Shutdown();
+                    return;
+                }
+                else
                 {
                     if (_centralService != null)
                     {
-                        await _centralService.ReportUpdateStatusAsync("failed", ex.Message);
+                        await _centralService.ReportUpdateStatusAsync("failed", "Failed to start updater PowerShell script.");
                     }
                 }
-
-                _isSelfUpdating = false;
-                if (!_settings.MaintenanceModeEnabled)
+            }
+            catch (Exception ex)
+            {
+                if (_centralService != null)
                 {
-                    HideMaintenanceOverlay();
+                    await _centralService.ReportUpdateStatusAsync("failed", ex.Message);
                 }
-            });
+            }
+
+            _isSelfUpdating = false;
+            if (!_settings.MaintenanceModeEnabled)
+            {
+                HideMaintenanceOverlay();
+            }
         }
         #endregion
 
