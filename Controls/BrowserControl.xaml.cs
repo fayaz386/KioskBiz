@@ -27,6 +27,7 @@ namespace KioskBiz.Controls
         private string _lastLoggedUrl = string.Empty;
         private DateTime _lastLoggedUrlUtc = DateTime.MinValue;
         private bool _suppressNextHomeVisitLog = true;
+        private string _lastAutoRetriedUrl = string.Empty;
 
         public BrowserControl()
         {
@@ -46,13 +47,15 @@ namespace KioskBiz.Controls
             }
         }
 
-        private static void CleanupOldFallbackWebViewFolders(string baseKioskDir)
+        private static void CleanupOldWebViewFolders(string baseKioskDir, string currentFolderName)
         {
             try
             {
                 if (!Directory.Exists(baseKioskDir)) return;
-                foreach (string dir in Directory.GetDirectories(baseKioskDir, "WebView2Data_*"))
+                foreach (string dir in Directory.GetDirectories(baseKioskDir, "WebView2Data*"))
                 {
+                    string name = Path.GetFileName(dir);
+                    if (name.Equals(currentFolderName, StringComparison.OrdinalIgnoreCase)) continue;
                     try { Directory.Delete(dir, recursive: true); } catch { }
                 }
             }
@@ -65,18 +68,20 @@ namespace KioskBiz.Controls
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "KioskBiz");
 
-            CleanupOldFallbackWebViewFolders(baseKioskDir);
+            // Always start with a fresh, clean WebView2 profile folder per launch (just like a fresh Edge profile).
+            // Prevents stale/corrupted cache, Akamai bot tokens, Service Workers, and 0x8007139F lock collisions.
+            string sessionFolderName = $"WebView2Data_{Environment.ProcessId}";
+            string sessionFolder = Path.Combine(baseKioskDir, sessionFolderName);
+            System.Threading.Tasks.Task.Run(() => CleanupOldWebViewFolders(baseKioskDir, sessionFolderName));
 
-            string primaryFolder = Path.Combine(baseKioskDir, "WebView2Data");
-            string fallbackFolder = Path.Combine(baseKioskDir, $"WebView2Data_{Environment.ProcessId}");
-            const string fullFlags = "--disable-notifications --disable-infobars --no-first-run --no-default-browser-check --disable-quic";
+            // Match regular Microsoft Edge's default network stack (QUIC/HTTP3, TLS, User-Agent, Client Hints)
+            // so strict WAF sites like ihg.com load identically to Microsoft Edge.
+            const string minimalFlags = "--disable-notifications --no-first-run --no-default-browser-check";
 
-            // Up to 3 attempts so boot-time races or locked/mismatched WebView2Data (0x8007139F) self-heal automatically
             var attempts = new (string Folder, string? Flags, int DelayMs)[]
             {
-                (primaryFolder, fullFlags, 0),
-                (fallbackFolder, fullFlags, 1200),
-                (fallbackFolder + "_safe", null, 1800)
+                (sessionFolder, minimalFlags, 0),
+                (sessionFolder + "_retry", null, 1200)
             };
 
             Exception? lastEx = null;
@@ -117,11 +122,7 @@ namespace KioskBiz.Controls
                 _isInitialized = true;
                 var core = WebViewHost.CoreWebView2;
 
-                // Keep the genuine WebView2 User-Agent & Client Hints intact for all normal websites
-                // (prevents Akamai/Cloudflare WAFs such as ihg.com from flagging spoofed CDP UA overrides as bots).
-                // Edge-brand masking is applied ONLY on google.com / google.ca inside WebResourceRequested & JS.
-
-                // Disable all browser-level popups, password prompts, autofill popups, and script dialogs
+                // Disable browser-level popups, password prompts, autofill popups, and script dialogs
                 core.Settings.IsPasswordAutosaveEnabled = false;
                 core.Settings.IsGeneralAutofillEnabled = false;
                 core.Settings.IsStatusBarEnabled = false;
@@ -138,7 +139,7 @@ namespace KioskBiz.Controls
                 core.NewWindowRequested += CoreWebView2_NewWindowRequested;
                 core.ContextMenuRequested += CoreWebView2_ContextMenuRequested;
 
-                // Intercept Google promo callout requests & Edge client-hint headers
+                // Intercept Google promo callout requests & Edge client-hint headers ONLY on Google domains
                 core.AddWebResourceRequestedFilter("*://*.google.com/*", CoreWebView2WebResourceContext.All);
                 core.AddWebResourceRequestedFilter("*://*.google.ca/*", CoreWebView2WebResourceContext.All);
                 core.WebResourceRequested += CoreWebView2_WebResourceRequested;
@@ -164,6 +165,34 @@ namespace KioskBiz.Controls
             try
             {
                 string url = WebViewHost.CoreWebView2.Source ?? string.Empty;
+
+                if (!e.IsSuccess)
+                {
+                    TxtStatus.Text = $"Page load failed ({e.WebErrorStatus}, HTTP {e.HttpStatusCode})";
+
+                    // Auto-retry once on transient network/protocol errors (e.g., ERR_FAILED / ConnectionAborted)
+                    if (!string.IsNullOrWhiteSpace(url) &&
+                        (url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                         url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) &&
+                        !url.Equals(_lastAutoRetriedUrl, StringComparison.OrdinalIgnoreCase) &&
+                        (e.WebErrorStatus == CoreWebView2WebErrorStatus.UnexpectedError ||
+                         e.WebErrorStatus == CoreWebView2WebErrorStatus.ConnectionAborted ||
+                         e.WebErrorStatus == CoreWebView2WebErrorStatus.ConnectionReset ||
+                         e.WebErrorStatus == CoreWebView2WebErrorStatus.Disconnected))
+                    {
+                        _lastAutoRetriedUrl = url;
+                        await System.Threading.Tasks.Task.Delay(1200);
+                        if (WebViewHost.CoreWebView2 != null)
+                        {
+                            WebViewHost.CoreWebView2.Navigate(url);
+                        }
+                    }
+                    return;
+                }
+
+                _lastAutoRetriedUrl = string.Empty;
+                TxtStatus.Text = "Ready";
+
                 if (url.Contains("google.", StringComparison.OrdinalIgnoreCase))
                 {
                     await WebViewHost.CoreWebView2.ExecuteScriptAsync("if (window.__kioskHideGooglePromos) window.__kioskHideGooglePromos();");
@@ -664,13 +693,9 @@ namespace KioskBiz.Controls
             {
                 try
                 {
-                    // Clear browser data (cookies, cache, history)
+                    // Clear ALL browser profile data (history, cookies, cache, service workers, IndexedDB, local storage)
                     await WebViewHost.CoreWebView2.Profile.ClearBrowsingDataAsync(
-                        CoreWebView2BrowsingDataKinds.BrowsingHistory |
-                        CoreWebView2BrowsingDataKinds.Cookies |
-                        CoreWebView2BrowsingDataKinds.CacheStorage |
-                        CoreWebView2BrowsingDataKinds.DiskCache |
-                        CoreWebView2BrowsingDataKinds.LocalStorage);
+                        CoreWebView2BrowsingDataKinds.AllProfile);
 
                     _suppressNextHomeVisitLog = true;
                     NavigateToUrl(_settings.HomePageUrl);
