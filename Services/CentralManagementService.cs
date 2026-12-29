@@ -59,7 +59,7 @@ namespace KioskBiz.Services
         public bool enableScreenSaver { get; set; } = true;
         public int uptimeMinutes { get; set; }
         public int memoryUsageMb { get; set; }
-        public string version { get; set; } = "2.6.1";
+        public string version { get; set; } = "2.6.2";
         public string? screenshotBase64 { get; set; }
         public List<UsageLogEntry>? usageLogs { get; set; }
     }
@@ -88,6 +88,7 @@ namespace KioskBiz.Services
         private int _heartbeatInFlight = 0;
         private int _screenUploadInFlight = 0;
         private int _usageFlushInFlight = 0;
+        private DateTime _lastSseActivityUtc = DateTime.MinValue;
         private readonly object _usageLock = new object();
         private readonly List<UsageLogEntry> _pendingUsageLogs = new List<UsageLogEntry>();
         private CancellationTokenSource? _sseCts;
@@ -193,7 +194,10 @@ namespace KioskBiz.Services
                         req.Headers.Add("X-Kiosk-Key", _settings.CentralApiKey.Trim());
                     }
 
-                    using var response = await SseHttpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false);
+                    using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    connectCts.CancelAfter(TimeSpan.FromSeconds(20));
+
+                    using var response = await SseHttpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, connectCts.Token).ConfigureAwait(false);
                     if (!response.IsSuccessStatusCode)
                     {
                         if (response.StatusCode == HttpStatusCode.Unauthorized)
@@ -202,12 +206,13 @@ namespace KioskBiz.Services
                             backoffSeconds = 60;
                         }
                         await Task.Delay(TimeSpan.FromSeconds(backoffSeconds), token).ConfigureAwait(false);
-                        backoffSeconds = Math.Min(60, backoffSeconds * 2);
+                        backoffSeconds = Math.Min(15, backoffSeconds * 2);
                         continue;
                     }
 
                     // Connected cleanly — reset backoff
                     backoffSeconds = 5;
+                    _lastSseActivityUtc = DateTime.UtcNow;
                     LastConnectionStatus = "Connected (Instant Live Ready)";
 
                     using var stream = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
@@ -218,8 +223,15 @@ namespace KioskBiz.Services
 
                     while (!token.IsCancellationRequested)
                     {
-                        string? line = await reader.ReadLineAsync(token).ConfigureAwait(false);
+                        // Server sends ': keepalive' every 25s. If 75s pass with no bytes (silent NAT/ngrok drop),
+                        // break out immediately and reconnect instead of hanging forever on a half-open socket.
+                        using var readCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                        readCts.CancelAfter(TimeSpan.FromSeconds(75));
+
+                        string? line = await reader.ReadLineAsync(readCts.Token).ConfigureAwait(false);
                         if (line == null) break; // Stream closed by server/proxy; reconnect politely
+
+                        _lastSseActivityUtc = DateTime.UtcNow;
 
                         if (line.Length == 0)
                         {
@@ -245,7 +257,7 @@ namespace KioskBiz.Services
                         }
                     }
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
                 {
                     break;
                 }
@@ -259,7 +271,7 @@ namespace KioskBiz.Services
                     try
                     {
                         await Task.Delay(TimeSpan.FromSeconds(backoffSeconds), token).ConfigureAwait(false);
-                        backoffSeconds = Math.Min(60, backoffSeconds * 2);
+                        backoffSeconds = Math.Min(15, backoffSeconds + 5);
                     }
                     catch (OperationCanceledException)
                     {
@@ -616,7 +628,7 @@ namespace KioskBiz.Services
                     enableScreenSaver = _settings.EnableScreenSaver,
                     uptimeMinutes = (int)(Environment.TickCount64 / 60000),
                     memoryUsageMb = memoryMb,
-                    version = "2.6.1",
+                    version = "2.6.2",
                     screenshotBase64 = screenshotBase64,
                     usageLogs = usageBatch.Count > 0 ? usageBatch : null
                 };
@@ -636,6 +648,12 @@ namespace KioskBiz.Services
                 {
                     LastSuccessfulSyncUtc = DateTime.UtcNow;
                     LastConnectionStatus = "Connected";
+
+                    // Self-heal SSE stream if no keepalive was received for > 90s
+                    if ((DateTime.UtcNow - _lastSseActivityUtc).TotalSeconds > 90)
+                    {
+                        StartSseListener();
+                    }
 
                     var result = await response.Content.ReadFromJsonAsync<ServerResponse>();
                     if (result != null)
@@ -985,7 +1003,7 @@ namespace KioskBiz.Services
                         : _settings.KioskDisplayName,
                     status = status ?? string.Empty,
                     message = message ?? string.Empty,
-                    version = "2.6.1"
+                    version = "2.6.2"
                 };
 
                 using var req = new HttpRequestMessage(HttpMethod.Post, $"{serverUrl}/api/kiosk/update-status")

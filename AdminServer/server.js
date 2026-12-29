@@ -57,16 +57,25 @@ function getOnlineThresholdMs(kioskInfo) {
     return (mins * 2 + 2) * 60 * 1000;
 }
 
-const SSE_DISCONNECT_GRACE_MS = 25000; // Mark offline 25s after SSE drops (avoids false alarms during quick reconnects)
+const SSE_DISCONNECT_GRACE_MS = 45000; // Allow 45s grace for quick ngrok/router SSE reconnects before marking Offline
 
 function isKioskCurrentlyOnline(id, data, now = Date.now()) {
     const client = kioskSseClients.get(id);
     const sseConnected = !!(client && !client.writableEnded && !client.destroyed);
     if (sseConnected) return true;
 
-    // For kiosks using the persistent SSE channel (v2.2+), closing the app or turning off the PC drops SSE immediately
+    // For kiosks using the persistent SSE channel (v2.2+):
+    // - If SSE dropped < 45s ago, keep online during reconnect
+    // - If a fresh HTTP heartbeat arrived AFTER SSE dropped (within its check-in interval), the PC is still online
+    // - Otherwise (app closed or PC powered off -> SSE dropped and no newer heartbeat), mark Offline within ~45s
     if (data.hasEverConnectedSse) {
-        return data.sseDisconnectedAt > 0 && (now - data.sseDisconnectedAt) < SSE_DISCONNECT_GRACE_MS;
+        if (data.sseDisconnectedAt > 0 && (now - data.sseDisconnectedAt) < SSE_DISCONNECT_GRACE_MS) {
+            return true;
+        }
+        if (data.lastSeenMs > (data.sseDisconnectedAt || 0) && (now - data.lastSeenMs) < getOnlineThresholdMs(data.info)) {
+            return true;
+        }
+        return false;
     }
 
     return (now - data.lastSeenMs) < getOnlineThresholdMs(data.info);
@@ -158,15 +167,23 @@ function pushSseToKiosk(kioskId, eventName, payloadObj) {
 
 // Send lightweight SSE keepalive comments every 25s (does NOT count as new HTTP requests)
 setInterval(() => {
+    const now = Date.now();
     for (const [kioskId, client] of kioskSseClients.entries()) {
         if (client.writableEnded || client.destroyed) {
             kioskSseClients.delete(kioskId);
+            const k = kiosks.get(kioskId);
+            if (k && !k.sseDisconnectedAt) k.sseDisconnectedAt = now;
             continue;
         }
         try {
             client.write(': keepalive\n\n');
         } catch {
             kioskSseClients.delete(kioskId);
+            const k = kiosks.get(kioskId);
+            if (k) {
+                k.hasEverConnectedSse = true;
+                k.sseDisconnectedAt = now;
+            }
         }
     }
 }, 25000);
