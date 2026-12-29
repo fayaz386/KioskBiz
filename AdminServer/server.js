@@ -785,6 +785,16 @@ const server = http.createServer(async (req, res) => {
                     lastSeen: new Date(now).toISOString()
                 };
 
+                // If kiosk just checked in on the uploaded update package version, mark its update status completed!
+                const activePkg = getUpdatePackageMeta();
+                if (activePkg.available &&
+                    existing.info.version === activePkg.version &&
+                    ['sent', 'queued', 'downloading', 'installing', 'waiting_guest'].includes(existing.info.lastUpdateStatus || '')) {
+                    existing.info.lastUpdateStatus = 'completed';
+                    existing.info.lastUpdateMessage = `✓ Updated to v${activePkg.version} successfully.`;
+                    existing.info.lastUpdateAt = new Date(now).toISOString();
+                }
+
                 // Ingest any batched usage logs piggybacked on the heartbeat (0 extra HTTP requests!)
                 if (Array.isArray(payload.usageLogs) && payload.usageLogs.length > 0) {
                     recordKioskUsageBatch(kioskId, displayName, existing.info.hotelName, payload.usageLogs);

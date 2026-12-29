@@ -193,6 +193,18 @@ try {{
     if (-not (Test-Path $wer)) {{ New-Item -Path $wer -Force | Out-Null }}
     Set-ItemProperty -Path $wer -Name 'DontShowUI' -Value 1 -Type DWord
 
+    # Grant KioskUser / Built-in Users Modify access to KioskBiz app folder & ProgramData\KioskBiz
+    # so 1-click Portal auto-updates and Admin Settings saves always succeed under KioskUser
+    try {{
+        $appDir = Split-Path -Parent $exe
+        if ($appDir -and (Test-Path $appDir)) {{
+            & icacls.exe $appDir /grant '*S-1-5-32-545:(OI)(CI)M' /T /C /Q | Out-Null
+        }}
+        $progData = 'C:\ProgramData\KioskBiz'
+        if (-not (Test-Path $progData)) {{ New-Item -ItemType Directory -Path $progData -Force | Out-Null }}
+        & icacls.exe $progData /grant '*S-1-5-32-545:(OI)(CI)M' /T /C /Q | Out-Null
+    }} catch {{ }}
+
     # Disable OneDrive scheduled tasks belonging to the KioskUser account (leaves Admin/CORP intact)
     try {{
         Get-ScheduledTask -TaskName '*OneDrive*' -ErrorAction SilentlyContinue | Where-Object {{

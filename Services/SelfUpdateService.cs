@@ -119,7 +119,17 @@ namespace KioskBiz.Services
                 string scriptPath = Path.Combine(Path.GetTempPath(), $"KioskBizApplyUpdate_{Guid.NewGuid():N}.ps1");
                 int pid = Process.GetCurrentProcess().Id;
 
-                string psScript = BuildUpdaterPowerShellScript(pid, sourceRoot, installDir, currentExe, workDir, scriptPath);
+                string psScript = BuildUpdaterPowerShellScript(
+                    pid,
+                    sourceRoot,
+                    installDir,
+                    currentExe,
+                    workDir,
+                    scriptPath,
+                    serverUrl,
+                    settings.CentralApiKey ?? string.Empty,
+                    settings.KioskId ?? string.Empty,
+                    string.IsNullOrWhiteSpace(settings.KioskDisplayName) ? Environment.MachineName : settings.KioskDisplayName);
                 File.WriteAllText(scriptPath, psScript, new UTF8Encoding(encoderShouldEmitUTF8Identifier: true));
 
                 return new SelfUpdateResult
@@ -167,8 +177,28 @@ namespace KioskBiz.Services
             string probe = Path.Combine(dir, $".kioskbiz_write_test_{Guid.NewGuid():N}.tmp");
             try
             {
+                // 1. Verify we can create & delete a file in the directory
                 File.WriteAllText(probe, "ok");
                 File.Delete(probe);
+
+                // 2. Verify we can ALSO modify existing app files (not just create new ones under CREATOR OWNER!).
+                // On Windows NTFS, standard users can sometimes create new files in C:\KioskBiz while being denied
+                // overwrite permission on existing Admin-owned KioskBiz.dll / KioskBiz.deps.json.
+                string[] existingProbes = new[]
+                {
+                    Path.Combine(dir, "KioskBiz.deps.json"),
+                    Path.Combine(dir, "KioskBiz.runtimeconfig.json")
+                };
+
+                foreach (string existingFile in existingProbes)
+                {
+                    if (File.Exists(existingFile))
+                    {
+                        using var fs = new FileStream(existingFile, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite);
+                        break;
+                    }
+                }
+
                 return true;
             }
             catch (Exception ex)
@@ -216,13 +246,21 @@ namespace KioskBiz.Services
             string targetDir,
             string relaunchExe,
             string tempWorkDir,
-            string selfScriptPath)
+            string selfScriptPath,
+            string portalServerUrl,
+            string portalApiKey,
+            string kioskId,
+            string kioskName)
         {
             string sSrc = EscapePsSingleQuoted(sourceRoot);
             string sDst = EscapePsSingleQuoted(targetDir);
             string sExe = EscapePsSingleQuoted(relaunchExe);
             string sTmp = EscapePsSingleQuoted(tempWorkDir);
             string sSelf = EscapePsSingleQuoted(selfScriptPath);
+            string sPortal = EscapePsSingleQuoted(portalServerUrl);
+            string sKey = EscapePsSingleQuoted(portalApiKey);
+            string sId = EscapePsSingleQuoted(kioskId);
+            string sName = EscapePsSingleQuoted(kioskName);
 
             return $@"
 $ErrorActionPreference = 'Continue'
@@ -232,19 +270,24 @@ $dst = '{sDst}'
 $exe = '{sExe}'
 $tmp = '{sTmp}'
 $self = '{sSelf}'
+$portal = '{sPortal}'
+$apiKey = '{sKey}'
+$kioskId = '{sId}'
+$kioskName = '{sName}'
 
-# 1. Wait up to 10 seconds for KioskBiz to exit cleanly, then force stop if needed
+# 1. Wait up to 10 seconds for KioskBiz to exit cleanly, then force stop any KioskBiz in this session
 for ($i = 0; $i -lt 20; $i++) {{
     if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{ break }}
     Start-Sleep -Milliseconds 500
 }}
 try {{
-    $p = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
-    if ($p) {{ Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue }}
+    $mySid = (Get-Process -Id $PID).SessionId
+    Get-Process -Name 'KioskBiz' -ErrorAction SilentlyContinue | Where-Object {{ $_.SessionId -eq $mySid }} | Stop-Process -Force -ErrorAction SilentlyContinue
 }} catch {{ }}
-Start-Sleep -Milliseconds 700
+Start-Sleep -Milliseconds 800
 
 # 2. Copy all files from update package into install directory (preserves kiosk_config.json & WebView2Data)
+$failedFiles = @()
 try {{
     $files = Get-ChildItem -Path $src -Recurse -File
     foreach ($f in $files) {{
@@ -258,17 +301,42 @@ try {{
             New-Item -ItemType Directory -Path $destParent -Force | Out-Null
         }}
 
-        for ($attempt = 0; $attempt -lt 6; $attempt++) {{
+        $copied = $false
+        $lastErr = ''
+        for ($attempt = 0; $attempt -lt 8; $attempt++) {{
             try {{
                 Copy-Item -Path $f.FullName -Destination $destPath -Force -ErrorAction Stop
                 Unblock-File -Path $destPath -ErrorAction SilentlyContinue
+                $copied = $true
                 break
             }} catch {{
+                $lastErr = $_.Exception.Message
                 Start-Sleep -Milliseconds 500
             }}
         }}
+        if (-not $copied) {{
+            $failedFiles += ""$rel ($lastErr)""
+        }}
     }}
-}} catch {{ }}
+}} catch {{
+    $failedFiles += $_.Exception.Message
+}}
+
+# 2b. If critical files failed to overwrite (e.g., NTFS Access Denied), report exact error back to Portal
+if ($failedFiles.Count -gt 0 -and -not [string]::IsNullOrWhiteSpace($portal)) {{
+    try {{
+        $errMsg = 'Could not overwrite: ' + (($failedFiles | Select-Object -First 3) -join '; ') + ' — Run icacls or launch once as Admin (CORP) to fix folder permissions.'
+        $body = @{{
+            kioskId = $kioskId
+            kioskName = $kioskName
+            status = 'failed'
+            message = $errMsg
+        }} | ConvertTo-Json -Compress
+        $headers = @{{ 'ngrok-skip-browser-warning' = 'true' }}
+        if (-not [string]::IsNullOrWhiteSpace($apiKey)) {{ $headers['X-Kiosk-Key'] = $apiKey }}
+        Invoke-RestMethod -Uri ""$portal/api/kiosk/update-status"" -Method Post -ContentType 'application/json' -Headers $headers -Body $body -TimeoutSec 10 | Out-Null
+    }} catch {{ }}
+}}
 
 # 3. Always relaunch KioskBiz so the kiosk never stays on a blank screen
 try {{
