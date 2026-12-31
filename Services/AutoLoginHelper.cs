@@ -155,7 +155,13 @@ try {{
     $domain = '{safeDomain}'
     $exe = '{safeExe}'
 
-    if ([ADSI]::Exists(""WinNT://./$user,user"")) {{
+    $userExists = $false
+    try {{ $userExists = [bool](Get-LocalUser -Name $user -ErrorAction SilentlyContinue) }} catch {{ }}
+    if (-not $userExists) {{
+        try {{ $userExists = [ADSI]::Exists(""WinNT://./$user,user"") }} catch {{ $userExists = $false }}
+    }}
+
+    if ($userExists) {{
         $u = [ADSI]""WinNT://./$user,user""
         $u.SetPassword($pass)
         $u.UserFlags.Value = ($u.UserFlags.Value -bor 0x10000 -bor 0x40)
@@ -361,11 +367,18 @@ try {{
     $user = '{safeUser}'
     $pass = '{safePass}'
 
-    if (-not [ADSI]::Exists(""WinNT://./$user,user"")) {{
+    $userExists = $false
+    try {{ $userExists = [bool](Get-LocalUser -Name $user -ErrorAction SilentlyContinue) }} catch {{ }}
+    if (-not $userExists) {{
+        try {{ $userExists = [ADSI]::Exists(""WinNT://./$user,user"") }} catch {{ $userExists = $false }}
+    }}
+
+    if (-not $userExists) {{
         $netOutput = & net.exe user $user $pass /add /comment:""Hotel Business Centre Kiosk Account"" /passwordchg:no /expires:never 2>&1
         if ($LASTEXITCODE -ne 0) {{
             throw ($netOutput -join "" `n"")
         }}
+        & net.exe localgroup Users $user /add 2>&1 | Out-Null
     }}
 
     $u = [ADSI]""WinNT://./$user,user""
@@ -408,7 +421,13 @@ try {{
     $user = '{safeUser}'
     $pass = '{safePass}'
 
-    if (-not [ADSI]::Exists(""WinNT://./$user,user"")) {{
+    $userExists = $false
+    try {{ $userExists = [bool](Get-LocalUser -Name $user -ErrorAction SilentlyContinue) }} catch {{ }}
+    if (-not $userExists) {{
+        try {{ $userExists = [ADSI]::Exists(""WinNT://./$user,user"") }} catch {{ $userExists = $false }}
+    }}
+
+    if (-not $userExists) {{
         throw ""Windows account '$user' does not exist yet. Click 'Create Windows KioskUser Account' first.""
     }}
 
